@@ -27,6 +27,7 @@ class DesktopTgProcess:
     folder_label: str
     window_title: str = ""
     hwnd: int = 0
+    all_pids: list[int] = field(default_factory=list)
 
     @property
     def process_id(self) -> int:
@@ -48,6 +49,7 @@ class Profile:
     username: str = ""
     phone: str = ""
     folder: str | None = None
+    folder_name: str = ""
     proxy: dict[str, Any] | None = None
     proxy_str: str = ""
     color: str | None = None
@@ -57,6 +59,12 @@ class Profile:
     source: str = ""
     desktop_running: bool = False
     tags: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.folder_name and not self.folder:
+            self.folder = self.folder_name
+        elif self.folder and not self.folder_name:
+            self.folder_name = str(self.folder)
 
 
 def sessions_dir() -> Path:
@@ -288,59 +296,132 @@ def focus_desktop_window(os_pid: int = 0, exe_path: str = "") -> bool:
     return found
 
 
+_TG_EXE_RE = re.compile(
+    r"^(telegram|ayugram|64gram|kotatogram|unigram|forkgram|nekogram|iogram|plusmessenger).*\.exe$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_process_workdir(exe_p: str, cmdline_list: list[str], cwd: str = "") -> str:
+    """Resolve the effective working directory (containing `tdata`) for a running Telegram Desktop process."""
+    # 1. Explicit `-workdir <dir>` argument in command line
+    for i, arg in enumerate(cmdline_list):
+        low = str(arg or "").strip().lower()
+        if low == "-workdir" and i + 1 < len(cmdline_list):
+            cand = str(cmdline_list[i + 1] or "").strip().strip('"')
+            if cand and Path(cand).is_dir():
+                return str(Path(cand).resolve())
+        elif low.startswith("-workdir="):
+            cand = str(arg)[9:].strip().strip('"')
+            if cand and Path(cand).is_dir():
+                return str(Path(cand).resolve())
+
+    exe_dir = Path(exe_p).resolve().parent if exe_p else None
+    # 2. Portable mode: `tdata` sits right next to `Telegram.exe`
+    if exe_dir and (exe_dir / "tdata").is_dir():
+        return str(exe_dir)
+
+    # 3. Current working directory has `tdata`
+    if cwd:
+        with contextlib.suppress(OSError):
+            cwd_p = Path(cwd).resolve()
+            if (cwd_p / "tdata").is_dir():
+                return str(cwd_p)
+
+    # 4. Installed / Microsoft Store Telegram Desktop -> `%APPDATA%\Telegram Desktop`
+    appdata = os.environ.get("APPDATA", "")
+    localapp = os.environ.get("LOCALAPPDATA", "")
+    exe_low = (exe_p or "").lower()
+    if "windowsapps" in exe_low and localapp:
+        pkgs = Path(localapp) / "Packages"
+        if pkgs.is_dir():
+            for pkg in pkgs.glob("TelegramMessengerLLP.TelegramDesktop*"):
+                roam = pkg / "LocalCache" / "Roaming" / "Telegram Desktop"
+                if (roam / "tdata").is_dir():
+                    return str(roam.resolve())
+            for pkg in pkgs.glob("*AyuGram*"):
+                roam = pkg / "LocalCache" / "Roaming" / "AyuGram Desktop"
+                if (roam / "tdata").is_dir():
+                    return str(roam.resolve())
+    if appdata:
+        for app_folder in ("Telegram Desktop", "AyuGram Desktop", "64Gram Desktop", "Kotatogram Desktop"):
+            roam = Path(appdata) / app_folder
+            if (roam / "tdata").is_dir():
+                if app_folder.split()[0].lower() in exe_low or "telegram" in exe_low:
+                    return str(roam.resolve())
+
+    return str(exe_dir) if exe_dir else ""
+
+
 def discover_running_desktop_telegrams() -> list[DesktopTgProcess]:
-    """Find all currently open Desktop Telegram processes on Windows (portable or installed)."""
-    out: list[DesktopTgProcess] = []
-    seen_dirs: set[str] = set()
+    """Find ALL currently open Desktop Telegram processes on Windows using native Unicode `psutil`
+    (zero PowerShell invocation, zero CP866/CP1251 Cyrillic mojibake, ~3 ms latency)."""
+    import contextlib as _ctx
+
+    by_norm_wd: dict[str, DesktopTgProcess] = {}
     titles = _enum_window_titles_by_pid()
 
-    if sys.platform == "win32":
-        try:
-            ps_cmd = (
-                "Get-CimInstance Win32_Process | "
-                "Where-Object { $_.ExecutablePath -and ($_.Name -match '^(?i)(telegram|ayugram|64gram|kotatogram|unigram).*\\.exe$' "
-                "-or (Test-Path (Join-Path (Split-Path $_.ExecutablePath -Parent) 'tdata'))) } | "
-                "ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)|$($_.CommandLine)\" }"
-            )
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                creationflags=creationflags,
-            )
-            for line in (res.stdout or "").splitlines():
-                parts = line.strip().split("|", 2)
-                if len(parts) < 2 or not parts[0].isdigit():
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline", "cwd"]):
+            try:
+                info = proc.info
+                os_pid = int(info.get("pid") or 0)
+                if os_pid <= 0 or os_pid == os.getpid():
                     continue
-                os_pid = int(parts[0])
-                exe_p = parts[1].strip()
-                cmdline = parts[2].strip() if len(parts) > 2 else ""
-                exe_dir = str(Path(exe_p).parent)
-                work_dir = exe_dir
-                m_wd = re.search(r'-workdir\s+(?:"([^"]+)"|(\S+))', cmdline, re.IGNORECASE)
-                if m_wd:
-                    wd_cand = (m_wd.group(1) or m_wd.group(2) or "").strip()
-                    if wd_cand:
-                        work_dir = wd_cand
+                pname = str(info.get("name") or "").strip()
+                exe_p = str(info.get("exe") or "").strip()
+                if not exe_p:
+                    continue
+                if "tg-desktop" in pname.lower() or "max-telegram" in pname.lower():
+                    continue
+                cmdline_raw = info.get("cmdline")
+                cmd_list = [str(x) for x in cmdline_raw] if isinstance(cmdline_raw, (list, tuple)) else []
+                cwd = str(info.get("cwd") or "").strip()
+
+                exe_parent = Path(exe_p).parent
+                has_adjacent_tdata = False
+                with _ctx.suppress(OSError):
+                    has_adjacent_tdata = (exe_parent / "tdata").is_dir()
+
+                is_tg_name = bool(_TG_EXE_RE.match(pname) or _TG_EXE_RE.match(Path(exe_p).name))
+                has_workdir_arg = any(str(a).lower().startswith("-workdir") for a in cmd_list)
+                if not (is_tg_name or has_adjacent_tdata or has_workdir_arg):
+                    continue
+
+                work_dir = _resolve_process_workdir(exe_p, cmd_list, cwd=cwd)
+                if not work_dir:
+                    continue
                 norm_wd = os.path.normcase(os.path.abspath(work_dir))
-                if norm_wd in seen_dirs:
+                title = titles.get(os_pid, "")
+                existing = by_norm_wd.get(norm_wd)
+                if existing is not None:
+                    if os_pid not in existing.all_pids:
+                        existing.all_pids.append(os_pid)
+                    if title and not existing.window_title:
+                        existing.window_title = title
+                        existing.os_pid = os_pid
                     continue
-                seen_dirs.add(norm_wd)
-                folder_label = Path(work_dir).name or Path(exe_dir).name or Path(exe_p).stem
-                out.append(
-                    DesktopTgProcess(
-                        os_pid=os_pid,
-                        exe_path=exe_p,
-                        work_dir=work_dir,
-                        folder_label=folder_label,
-                        window_title=titles.get(os_pid, ""),
-                    )
+
+                wd_path = Path(work_dir)
+                folder_label = wd_path.name
+                if folder_label.lower() in ("telegram", "telegram desktop", "ayugram", "64gram", "kotatogram") and wd_path.parent.name:
+                    folder_label = wd_path.parent.name
+                by_norm_wd[norm_wd] = DesktopTgProcess(
+                    os_pid=os_pid,
+                    exe_path=exe_p,
+                    work_dir=work_dir,
+                    folder_label=folder_label or Path(exe_p).stem,
+                    window_title=title,
+                    all_pids=[os_pid],
                 )
-        except Exception as exc:
-            logger.debug("discover_running_desktop_telegrams error: %s", exc)
-    return out
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
+    except Exception as exc:
+        logger.debug("discover_running_desktop_telegrams psutil error: %s", exc)
+
+    return list(by_norm_wd.values())
 
 
 def is_dolphin_port_open(*_a, **_kw) -> bool:
@@ -391,6 +472,9 @@ class Dolphin:
 
     async def __aexit__(self, *_exc) -> None:
         return None
+
+    async def profiles_by_folder(self) -> list[Profile]:
+        return await self.list_profiles()
 
     async def list_profiles(self) -> list[Profile]:
         aliases = vault.get_profile_aliases()
@@ -455,7 +539,7 @@ class Dolphin:
                     tdata_dir=tdata_d,
                     source=src_kind,
                     desktop_running=is_run,
-                    tags=vault.get_profile_tags(pid),
+                    tags=vault.get_profile_tag_list(pid),
                 )
             )
         return out

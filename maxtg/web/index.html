@@ -5445,7 +5445,8 @@ dialog.diag-dialog::backdrop {
     <div class="top">
       <div id="net-status-list" class="net-status online" title="Состояние соединения (нажмите для проверки)"><span class="net-dot"></span><span class="net-text">В сети</span></div>
       <input class="search" id="search" type="search" spellcheck="false" placeholder="Поиск по чатам" autocomplete="off" title="Поиск (Ctrl+K)">
-      <button class="headbtn" id="profiles-mgr-btn" aria-label="Управление профилями Dolphin" title="Управление профилями Dolphin: открыть новый, закрыть или убрать из активных"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></button>
+      <button class="headbtn" id="profiles-sign-btn" aria-label="Подписать профили Telegram" title="Подписать профили Telegram (задать свои имена, папки и цвета)"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
+      <button class="headbtn" id="profiles-mgr-btn" aria-label="Профили Telegram и авто-подхват" title="Профили Telegram: подхватить все открытые ТГ на сервере, подписать, теги и управление"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></button>
       <button class="headbtn" id="folder-arch-btn" aria-label="Архив и цвета папок Dolphin" title="Архив по папкам Dolphin: выгрузка, импорт и цвета папок"><svg viewBox="0 0 24 24"><path d="M21 8v11a2 2 0 01-2 2H5a2 2 0 01-2-2V8m18 0l-2-4H5L3 8m18 0H3m7 4h4"/></svg></button>
       <button class="headbtn" id="theme-btn" aria-label="Сменить тему" title="Сменить тему"></button>
       <button class="headbtn" id="menu-btn" aria-label="Меню" title="Меню: масштаб, папки, темы"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
@@ -6633,20 +6634,25 @@ function syncFolderColorState(d) {
   return changed;
 }
 
-function openProfileCustomizeModal(targetPid) {
+function openProfileCustomizeModal(targetPid, onSavedCb) {
   document.querySelectorAll(".prof-cust-bg").forEach((x) => x.remove());
   const bg = document.createElement("div");
   bg.className = "sheet-bg prof-cust-bg";
-  bg.style.zIndex = "10025";
+  bg.style.zIndex = "10035";
   guardSheet(bg);
   const sh = document.createElement("div");
   sh.className = "sheet";
-  sh.style.maxWidth = "520px";
-  sh.style.width = "95vw";
+  sh.style.maxWidth = "680px";
+  sh.style.width = "96vw";
+  sh.style.maxHeight = "90vh";
+  sh.style.display = "flex";
+  sh.style.flexDirection = "column";
   const close = () => bg.remove();
   bg.onclick = (e) => { if (e.target === bg) close(); };
 
   const allAccs = [...(S.accounts || []), ...(S.offline || [])];
+  const hasExplicitTarget = targetPid !== undefined && targetPid !== null && Number(targetPid) > 0;
+  let viewMode = (hasExplicitTarget || allAccs.length <= 1) ? "single" : "batch";
   let selPid = Number(targetPid || S.p || (allAccs[0] && allAccs[0].p) || 0);
   if (!allAccs.some((a) => Number(a.p) === selPid) && allAccs.length) {
     selPid = Number(allAccs[0].p);
@@ -6660,45 +6666,78 @@ function openProfileCustomizeModal(targetPid) {
         ["#6366f1", "Индиго"], ["#14b8a6", "Бирюзовый"], ["#eab308", "Золотой"],
       ];
 
+  const batchDrafts = new Map();
+  allAccs.forEach((a) => {
+    batchDrafts.set(Number(a.p), {
+      alias: a.alias || "",
+      folder: a.folder || "",
+      color: getProfileColor(a.p, true) || a.color || "",
+    });
+  });
+
   const renderModal = () => {
     const acc = allAccs.find((a) => Number(a.p) === selPid) || null;
-    const curColor = (acc && getProfileColor(acc.p, true)) || (acc && acc.color) || "";
-    const curAlias = (acc && acc.alias) || "";
+    const dCur = batchDrafts.get(selPid) || {
+      alias: (acc && acc.alias) || "",
+      folder: (acc && acc.folder) || "",
+      color: (acc && getProfileColor(acc.p, true)) || (acc && acc.color) || "",
+    };
     const curNative = (acc && acc.native_name) || (acc && acc.name) || "";
-    const curFolder = (acc && acc.folder) || "";
-    let pickedColor = curColor;
+    let pickedColor = dCur.color || "";
 
     sh.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
-        <h3 style="margin:0;font-size:16.5px;">🎨 Подписи и подсветка ТГ-профилей</h3>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-shrink:0;">
+        <div>
+          <h3 style="margin:0;font-size:16.5px;">✏️ Подписи, папки и цвета ТГ-профилей</h3>
+          <div style="font-size:11.5px;opacity:0.7;margin-top:2px;">Настоящий ник и @username внутри самого Telegram никогда не меняются</div>
+        </div>
         <button type="button" id="pc-x" class="newprof-x" aria-label="Закрыть">✕</button>
       </div>
-      <div id="pc-toggle-row" style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid var(--sep);cursor:pointer;margin-bottom:12px;">
-        <div style="font-size:13.5px;font-weight:600;">🎨 Подсветка профилей по цветам (по желанию)</div>
-        <div id="pc-toggle-sw" class="ms-toggle${S.profileColorsEnabled ? " on" : ""}"></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;flex-shrink:0;">
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="pc-tab-batch" style="cursor:pointer;padding:6px 12px;border-radius:9px;border:1px solid ${viewMode === "batch" ? "var(--accent)" : "var(--sep)"};background:${viewMode === "batch" ? "rgba(59,130,246,0.18)" : "var(--bg)"};color:var(--text);font-size:12.5px;font-weight:${viewMode === "batch" ? "700" : "500"};">📋 Все профили списком (${allAccs.length})</button>
+          <button type="button" id="pc-tab-single" style="cursor:pointer;padding:6px 12px;border-radius:9px;border:1px solid ${viewMode === "single" ? "var(--accent)" : "var(--sep)"};background:${viewMode === "single" ? "rgba(59,130,246,0.18)" : "var(--bg)"};color:var(--text);font-size:12.5px;font-weight:${viewMode === "single" ? "700" : "500"};">✏️ Один профиль</button>
+        </div>
+        <div id="pc-toggle-row" style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:var(--bg);border:1px solid var(--sep);cursor:pointer;">
+          <span style="font-size:12.5px;font-weight:600;">🎨 Цвета</span>
+          <div id="pc-toggle-sw" class="ms-toggle${S.profileColorsEnabled ? " on" : ""}"></div>
+        </div>
       </div>
-      ${allAccs.length ? `
-        <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">Выберите профиль Telegram:</label>
-        <select id="pc-acc-sel" style="width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:10px;">
-          ${allAccs.map((a) => `<option value="${a.p}" ${Number(a.p) === selPid ? "selected" : ""}>${esc(a.name)}${a.native_name && a.native_name !== a.name ? " — [" + esc(a.native_name) + "]" : ""}</option>`).join("")}
-        </select>
-        <div style="padding:8px 11px;border-radius:10px;background:rgba(59,130,246,0.10);border:1px solid rgba(59,130,246,0.25);font-size:12.5px;margin-bottom:10px;">
-          👤 <b>Ник в самом Telegram (не меняется):</b> ${esc(curNative || ("ID " + selPid))}
+      ${!allAccs.length ? `
+        <div style="padding:22px;text-align:center;opacity:0.8;font-size:13.5px;">
+          Нет подключённых Telegram-профилей.<br>Откройте «Профили» и нажмите <b>⚡ Подхватить открытые ТГ</b>.
         </div>
-        <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">✏️ Подпись профиля в нашей программе (пусто = ник из ТГ):</label>
-        <input id="pc-alias" type="text" value="${esc(curAlias)}" placeholder="Например: МЕН 1 Светлый жест / 1 ВКЛАД..." style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:10px;">
-        <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">📁 Папка в программе (опционально):</label>
-        <input id="pc-folder" type="text" value="${esc(curFolder)}" placeholder="Например: Ленка 4 / Основные..." style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:12px;">
-        <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:6px;">🎨 Индивидуальный цвет подсветки профиля:</label>
-        <div id="pc-palette" style="display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:12px;"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" id="pc-clear-col" class="opt" style="flex:1;min-width:130px;padding:9px 12px;border-radius:10px;border:1px solid var(--sep);text-align:center;">Без цвета</button>
-          <button type="button" id="pc-save" class="opt" style="flex:1.4;min-width:150px;padding:9px 14px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:700;text-align:center;">💾 Сохранить</button>
+      ` : viewMode === "batch" ? `
+        <div id="pc-batch-list" style="flex:1 1 auto;overflow-y:auto;min-height:160px;max-height:58vh;display:flex;flex-direction:column;gap:8px;padding-right:4px;margin-bottom:12px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-shrink:0;">
+          <button type="button" id="pc-batch-save" class="opt" style="padding:10px 18px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:700;text-align:center;cursor:pointer;">💾 Сохранить все подписи</button>
         </div>
-      ` : `<div style="padding:18px;text-align:center;opacity:0.75;font-size:13.5px;">Нет подключённых Telegram-профилей. Подключите открытый на рабочем столе ТГ в окне сервера на ПК.</div>`}
+      ` : `
+        <div style="overflow-y:auto;padding-right:2px;">
+          <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">Выберите профиль Telegram:</label>
+          <select id="pc-acc-sel" style="width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:10px;">
+            ${allAccs.map((a) => `<option value="${a.p}" ${Number(a.p) === selPid ? "selected" : ""}>${esc(a.name)}${a.native_name && a.native_name !== a.name ? " — [" + esc(a.native_name) + "]" : ""}${a.folder ? " · 📁 " + esc(a.folder) : ""}</option>`).join("")}
+          </select>
+          <div style="padding:8px 11px;border-radius:10px;background:rgba(59,130,246,0.10);border:1px solid rgba(59,130,246,0.25);font-size:12.5px;margin-bottom:10px;">
+            👤 <b>Настоящий ник в самом Telegram:</b> ${esc(curNative || ("ID " + selPid))}
+          </div>
+          <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">✏️ Подпись профиля в нашей программе (оставьте пустым, чтобы показывать ник из ТГ):</label>
+          <input id="pc-alias" type="text" value="${esc(dCur.alias)}" placeholder="Например: МЕН 1 Светлый жест / 1 ВКЛАД..." style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:10px;">
+          <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:4px;">📁 Папка в программе (опционально):</label>
+          <input id="pc-folder" type="text" value="${esc(dCur.folder)}" placeholder="Например: т1 / Основные / Ленка..." style="width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid var(--sep);background:var(--bg);color:var(--text);font-size:14px;margin-bottom:12px;">
+          <label style="display:block;font-size:12px;opacity:0.8;margin-bottom:6px;">🎨 Индивидуальный цвет подсветки профиля:</label>
+          <div id="pc-palette" style="display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-bottom:12px;"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" id="pc-clear-col" class="opt" style="flex:1;min-width:130px;padding:9px 12px;border-radius:10px;border:1px solid var(--sep);text-align:center;">Без цвета</button>
+            <button type="button" id="pc-save" class="opt" style="flex:1.4;min-width:150px;padding:9px 14px;border-radius:10px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:700;text-align:center;">💾 Сохранить подпись</button>
+          </div>
+        </div>
+      `}
     `;
 
     sh.querySelector("#pc-x").onclick = close;
+    sh.querySelector("#pc-tab-batch").onclick = () => { viewMode = "batch"; renderModal(); };
+    sh.querySelector("#pc-tab-single").onclick = () => { viewMode = "single"; renderModal(); };
     sh.querySelector("#pc-toggle-row").onclick = async () => {
       const next = !S.profileColorsEnabled;
       S.profileColorsEnabled = next;
@@ -6716,7 +6755,110 @@ function openProfileCustomizeModal(targetPid) {
 
     if (!allAccs.length) return;
 
+    if (viewMode === "batch") {
+      const box = sh.querySelector("#pc-batch-list");
+      allAccs.forEach((a) => {
+        const pid = Number(a.p);
+        const dr = batchDrafts.get(pid) || { alias: a.alias || "", folder: a.folder || "", color: a.color || "" };
+        batchDrafts.set(pid, dr);
+        const nativeTxt = a.native_name || a.name || ("ID " + pid);
+        const leadsN = Number(a.lead_chats || 0);
+        const row = document.createElement("div");
+        row.style.cssText = "padding:9px 11px;border-radius:11px;background:var(--bg);border:1px solid var(--sep);display:flex;flex-direction:column;gap:6px;";
+        row.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="font-size:12.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="b-col-dot" style="width:12px;height:12px;border-radius:50%;display:inline-block;background:${esc(dr.color || "rgba(148,163,184,0.35)")};cursor:pointer;" title="Нажмите, чтобы выбрать цвет профиля"></span>
+              <b>👤 ${esc(nativeTxt)}</b>
+              <span style="opacity:0.55;font-size:11px;">#${pid}</span>
+              ${leadsN ? `<span style="color:#60a5fa;font-size:11px;font-weight:600;">· 👥 ${leadsN}</span>` : ""}
+              ${a.problem ? `<span style="color:#f87171;font-size:11px;">· 🔴 не авторизован</span>` : ""}
+            </div>
+            <button type="button" class="b-edit-one" style="cursor:pointer;padding:2px 8px;border-radius:6px;border:1px solid var(--sep);background:transparent;color:var(--text);font-size:11px;opacity:0.8;">🎨 Палитра</button>
+          </div>
+          <div style="display:flex;gap:7px;flex-wrap:wrap;">
+            <input type="text" class="b-alias" value="${esc(dr.alias)}" placeholder="✏️ Подпись профиля (пусто = ${esc(nativeTxt)})" style="flex:2;min-width:190px;padding:7px 10px;border-radius:8px;border:1px solid var(--sep);background:var(--card, var(--bg2));color:var(--text);font-size:13px;">
+            <input type="text" class="b-folder" value="${esc(dr.folder)}" placeholder="📁 Папка" style="flex:1;min-width:110px;padding:7px 10px;border-radius:8px;border:1px solid var(--sep);background:var(--card, var(--bg2));color:var(--text);font-size:13px;">
+          </div>
+        `;
+        const aliasInp = row.querySelector(".b-alias");
+        const folderInp = row.querySelector(".b-folder");
+        const dotEl = row.querySelector(".b-col-dot");
+        aliasInp.oninput = () => { dr.alias = aliasInp.value; };
+        folderInp.oninput = () => { dr.folder = folderInp.value; };
+        const openSingleForThis = () => {
+          selPid = pid;
+          viewMode = "single";
+          renderModal();
+        };
+        dotEl.onclick = openSingleForThis;
+        row.querySelector(".b-edit-one").onclick = openSingleForThis;
+        aliasInp.onkeydown = (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            sh.querySelector("#pc-batch-save")?.click();
+          }
+        };
+        box.appendChild(row);
+      });
+
+      sh.querySelector("#pc-batch-save").onclick = async () => {
+        const btn = sh.querySelector("#pc-batch-save");
+        btn.disabled = true;
+        btn.textContent = "⏳ Сохраняю…";
+        try {
+          const items = [];
+          for (const [pid, dr] of batchDrafts.entries()) {
+            items.push({
+              p: pid,
+              alias: String(dr.alias || "").trim(),
+              folder: String(dr.folder || "").trim(),
+              color: String(dr.color || "").trim(),
+            });
+          }
+          const r = await api("profiles/customize_batch", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items }),
+          });
+          if (r && r.ok) {
+            await loadAccounts();
+            if (typeof renderChats === "function" && S.mode !== "problems" && S.mode !== "archive") renderChats(true);
+            if (typeof onSavedCb === "function") {
+              try { await onSavedCb(); } catch (e) {}
+            }
+            toast(`✅ Подписи сохранены (${r.count || items.length} проф.)`);
+            haptic("success");
+            close();
+          } else {
+            toast("Ошибка: " + ((r && r.error) || "не удалось сохранить"));
+          }
+        } catch (e) {
+          toast("Ошибка: " + (e.message || e));
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "💾 Сохранить все подписи";
+          }
+        }
+      };
+      return;
+    }
+
+    const aliasEl = sh.querySelector("#pc-alias");
+    const folderEl = sh.querySelector("#pc-folder");
+    requestAnimationFrame(() => {
+      if (aliasEl && aliasEl.isConnected) {
+        try { aliasEl.focus(); aliasEl.select(); } catch (e) {}
+      }
+    });
+
     sh.querySelector("#pc-acc-sel").onchange = (e) => {
+      batchDrafts.set(selPid, {
+        alias: aliasEl ? aliasEl.value : "",
+        folder: folderEl ? folderEl.value : "",
+        color: pickedColor,
+      });
       selPid = Number(e.target.value);
       renderModal();
     };
@@ -6748,13 +6890,14 @@ function openProfileCustomizeModal(targetPid) {
       refreshSwatches();
     };
 
-    sh.querySelector("#pc-save").onclick = async () => {
+    const doSaveSingle = async () => {
       const saveBtn = sh.querySelector("#pc-save");
       saveBtn.disabled = true;
       saveBtn.textContent = "Сохраняю…";
       try {
-        const aliasVal = sh.querySelector("#pc-alias").value.trim();
-        const folderVal = sh.querySelector("#pc-folder").value.trim();
+        const aliasVal = aliasEl.value.trim();
+        const folderVal = folderEl.value.trim();
+        batchDrafts.set(selPid, { alias: aliasVal, folder: folderVal, color: pickedColor });
         const r = await api("profile/customize", {}, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -6768,7 +6911,10 @@ function openProfileCustomizeModal(targetPid) {
         if (r && r.ok) {
           await loadAccounts();
           if (typeof renderChats === "function" && S.mode !== "problems" && S.mode !== "archive") renderChats(true);
-          toast("✅ Профиль обновлён (ник в самом ТГ не изменён)");
+          if (typeof onSavedCb === "function") {
+            try { await onSavedCb(); } catch (e) {}
+          }
+          toast("✅ Подпись профиля сохранена (ник в ТГ не изменён)");
           haptic("success");
           close();
         } else {
@@ -6779,8 +6925,15 @@ function openProfileCustomizeModal(targetPid) {
       } finally {
         if (saveBtn.isConnected) {
           saveBtn.disabled = false;
-          saveBtn.textContent = "💾 Сохранить";
+          saveBtn.textContent = "💾 Сохранить подпись";
         }
+      }
+    };
+    sh.querySelector("#pc-save").onclick = doSaveSingle;
+    aliasEl.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        doSaveSingle();
       }
     };
   };
@@ -8114,6 +8267,10 @@ function accountMenu(a) {
   const tagMetas = resolveProfileTagsMeta(a);
   const tagSummary = formatProfileTagsText(tagMetas);
   const leadCount = Number(a.lead_chats || 0);
+  if (S.admin) {
+    opts.push(["✏️ Подписать профиль (имя / папка / цвет)…", () => openProfileCustomizeModal(a.p)]);
+    opts.push(["📋 Подписать все профили списком…", () => openProfileCustomizeModal(null)]);
+  }
   opts.push([
     tagMetas.length ? `🏷 Теги профиля: ${tagSummary}` : "🏷 Проставить теги профиля…",
     () => openProfileTagPickerModal(a.p, a.name, tagMetas.map((m) => m.tag), leadCount),
@@ -28900,6 +29057,7 @@ function renameFolderPrompt(f) {
 }
 $("menu-btn").onclick = openMenu;
 if ($("theme-btn")) $("theme-btn").onclick = toggleQuickTheme;
+if ($("profiles-sign-btn")) $("profiles-sign-btn").onclick = () => openProfileCustomizeModal(null);
 if ($("profiles-mgr-btn")) $("profiles-mgr-btn").onclick = () => openProfilesManagerModal();
 if ($("folder-arch-btn")) $("folder-arch-btn").onclick = () => openFolderArchiveModal();
 if ($("arch-folder-btn")) $("arch-folder-btn").onclick = () => openFolderArchiveModal();
@@ -28956,8 +29114,8 @@ async function openProfilesManagerModal(initialFilter) {
   sh.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-shrink:0;">
       <div>
-        <h3 id="pm-modal-title" style="margin:0;font-size:16px;display:flex;align-items:center;gap:6px;">🧩 Профили Dolphin</h3>
-        <div style="font-size:11.5px;opacity:0.68;margin-top:2px;">Теги профилей, прокси (⇄ проверка без запуска браузера), чаты с лидами и управление · ПКМ — быстрое меню</div>
+        <h3 id="pm-modal-title" style="margin:0;font-size:16px;display:flex;align-items:center;gap:6px;">📱 Профили Telegram (TG-Desktop)</h3>
+        <div style="font-size:11.5px;opacity:0.68;margin-top:2px;">Подписи профилей, авто-подхват открытых Telegram.exe по tdata, прокси, теги и чаты с лидами</div>
       </div>
       <button type="button" data-act="close" class="inline-tag" style="cursor:pointer;padding:5px 11px;min-block-size:28px;min-inline-size:28px;border-radius:8px;border:1px solid var(--border);background:var(--card);font-size:12px;">✕ Закрыть</button>
     </div>
@@ -28965,9 +29123,10 @@ async function openProfilesManagerModal(initialFilter) {
     <div id="pm-stats" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;flex-shrink:0;"></div>
 
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;flex-shrink:0;">
-      <label for="pm-search" class="visually-hidden">Поиск по имени профиля, ID, прокси, тегу или папке Dolphin</label>
-      <input id="pm-search" type="search" placeholder="🔎 Поиск по имени профиля, ID, прокси, тегу или папке Dolphin…" autocomplete="off" spellcheck="false" style="flex:1;min-width:190px;padding:7px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;">
-      <button type="button" id="pm-reload-btn" class="inline-tag" style="cursor:pointer;padding:6px 10px;min-block-size:30px;border-radius:9px;border:1px solid var(--border);background:var(--card);font-size:12px;font-weight:600;" title="Пересканировать список профилей из Dolphin Anty">🔄 Обновить из Dolphin</button>
+      <label for="pm-search" class="visually-hidden">Поиск по имени профиля, нику ТГ, ID, прокси, тегу или папке</label>
+      <input id="pm-search" type="search" placeholder="🔎 Поиск по подписи, нику ТГ, ID, прокси, тегу или папке…" autocomplete="off" spellcheck="false" style="flex:1;min-width:190px;padding:7px 10px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px;">
+      <button type="button" id="pm-sign-all-btn" class="inline-tag" style="cursor:pointer;padding:6px 11px;min-block-size:30px;border-radius:9px;border:1px solid rgba(59,130,246,0.45);background:rgba(59,130,246,0.16);color:#93c5fd;font-size:12px;font-weight:700;" title="Открыть быстрый список подписывания всех профилей">✏️ Подписать все</button>
+      <button type="button" id="pm-reload-btn" class="inline-tag" style="cursor:pointer;padding:6px 11px;min-block-size:30px;border-radius:9px;border:1px solid rgba(16,185,129,0.45);background:rgba(16,185,129,0.16);color:#34d399;font-size:12px;font-weight:700;" title="Найти все открытые Telegram.exe на сервере и папки tdata и подключить их">⚡ Подхватить открытые ТГ</button>
     </div>
 
     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:6px;flex-shrink:0;">
@@ -29430,6 +29589,12 @@ async function openProfilesManagerModal(initialFilter) {
         nmText.style.cssText = `font-weight:600;font-size:13px;${p.dropped ? "color:#fca5a5;" : pProxyErr ? "color:#fdba74;" : ""}`;
         nmText.textContent = p.name;
         nameWrap.appendChild(nmText);
+        if (p.native_name && p.native_name !== p.name) {
+          const natSpan = document.createElement("span");
+          natSpan.style.cssText = "font-size:11.5px;color:#93c5fd;opacity:0.85;";
+          natSpan.textContent = `[${p.native_name}]`;
+          nameWrap.appendChild(natSpan);
+        }
         info.appendChild(nameWrap);
         const restMeta = document.createElement("span");
         restMeta.style.cssText = "display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;";
@@ -29476,6 +29641,23 @@ async function openProfilesManagerModal(initialFilter) {
             checkProxies([p.id], p.name);
           };
           actions.appendChild(pxBtn);
+        }
+
+        if (canManage) {
+          const signBtn = document.createElement("button");
+          signBtn.type = "button";
+          signBtn.disabled = isBusy;
+          signBtn.style.cssText = "cursor:pointer;padding:4px 8px;min-block-size:26px;border-radius:7px;border:1px solid rgba(59,130,246,0.45);background:rgba(59,130,246,0.14);color:#93c5fd;font-size:11px;font-weight:600;";
+          signBtn.textContent = "✏️ Подписать";
+          signBtn.title = "Изменить подпись профиля, папку или цвет подсветки";
+          signBtn.onclick = (e) => {
+            e.stopPropagation();
+            openProfileCustomizeModal(p.id, async () => {
+              await loadAccounts();
+              await fetchProfiles(false);
+            });
+          };
+          actions.appendChild(signBtn);
         }
 
         const tagBtn = document.createElement("button");
@@ -29569,14 +29751,20 @@ async function openProfilesManagerModal(initialFilter) {
             hideBtn.type = "button";
             hideBtn.disabled = isBusy;
             hideBtn.style.cssText = "cursor:pointer;padding:4px 8px;min-block-size:26px;border-radius:7px;border:1px solid rgba(239,68,68,0.38);background:rgba(239,68,68,0.1);color:#f87171;font-size:11px;";
-            hideBtn.textContent = "✕ Убрать";
-            hideBtn.title = "Убрать профиль из активного списка, чтобы он не висел в панели";
-            hideBtn.setAttribute("aria-label", `✕ Убрать профиль ${p.name}`);
+            hideBtn.textContent = "🗑 Удалить";
+            hideBtn.title = "Удалить неактивную/разлогиненную сессию профиля из программы";
+            hideBtn.setAttribute("aria-label", `🗑 Удалить профиль ${p.name}`);
             hideBtn.onclick = async () => {
               busyPid = p.id; renderList();
               try {
-                await closeProfile(p.id, p.name, true);
+                await api("profile/delete", {}, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ p: p.id }),
+                });
+                await loadAccounts();
                 await fetchProfiles(false);
+                toast(`🗑 Профиль ${p.name} удалён из списка`);
               } finally {
                 busyPid = null; renderList();
               }
@@ -29624,15 +29812,43 @@ async function openProfilesManagerModal(initialFilter) {
     renderList();
   };
 
+  const signAllBtn = sh.querySelector("#pm-sign-all-btn");
+  if (signAllBtn) {
+    signAllBtn.style.display = canManage ? "" : "none";
+    signAllBtn.onclick = () => {
+      openProfileCustomizeModal(null, async () => {
+        await loadAccounts();
+        await fetchProfiles(false);
+      });
+    };
+  }
+
   reloadBtn.onclick = async () => {
     reloadBtn.disabled = true;
-    reloadBtn.textContent = "⏳ Обновляю…";
+    reloadBtn.textContent = "⏳ Ищу открытые ТГ…";
     try {
-      await fetchProfiles(true, true);
-      toast("Список профилей из Dolphin обновлён");
+      let scanRes = null;
+      if (canManage) {
+        try {
+          scanRes = await api("tdata/scan", {}, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ include_running: true }),
+          });
+        } catch (e) {}
+      }
+      await loadAccounts();
+      await fetchProfiles(true, false);
+      if (scanRes && scanRes.ok) {
+        const allN = (scanRes.all_pids || []).length;
+        const newN = (scanRes.new_pids || []).length;
+        toast(`⚡ Подхвачено ТГ-аккаунтов из tdata: ${allN} (новых: ${newN})`);
+      } else {
+        toast("Список профилей обновлён");
+      }
     } finally {
       reloadBtn.disabled = false;
-      reloadBtn.textContent = "🔄 Обновить из Dolphin";
+      reloadBtn.textContent = "⚡ Подхватить открытые ТГ";
     }
   };
 

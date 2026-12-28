@@ -129,15 +129,29 @@ def to_file_part(key_name: bytes | str) -> str:
 
 
 def read_tdf_file(base_path: Path) -> tuple[int, bytes] | None:
-    """Read and MD5-verify a Telegram Desktop `TDF$` file (`<base>s`, `<base>0`, `<base>1`, or `<base>`)."""
+    """Read and MD5-verify a Telegram Desktop `TDF$` file (`<base>s`, `<base>1`, `<base>0`, or `<base>`)."""
     base_str = str(base_path)
-    candidates: list[Path] = []
-    if base_path.is_file():
-        candidates.append(base_path)
-    for suffix in ("s", "0", "1", ""):
-        cand = Path(base_str + suffix)
-        if cand not in candidates and cand.is_file():
-            candidates.append(cand)
+    primary_s = Path(base_str + "s")
+    numbered: list[Path] = []
+    for suffix in ("1", "0", ""):
+        cand = Path(base_str + suffix) if suffix else base_path
+        if cand.is_file() and cand != primary_s:
+            numbered.append(cand)
+    # Sort numbered transaction files (`1`, `0`) newest-first so latest write wins
+    with contextlib.suppress(OSError):
+        numbered.sort(key=lambda x: x.stat().st_mtime_ns, reverse=True)
+
+    candidates: list[Path] = ([primary_s] if primary_s.is_file() else []) + numbered
+    # Case-insensitive fallback if a TData converter wrote lowercase hex filenames
+    if not candidates and base_path.parent.is_dir():
+        want_prefixes = {
+            (base_path.name + sfx).lower()
+            for sfx in ("s", "1", "0", "")
+        }
+        with contextlib.suppress(OSError):
+            for f in base_path.parent.iterdir():
+                if f.is_file() and f.name.lower() in want_prefixes:
+                    candidates.append(f)
 
     for p in candidates:
         try:
@@ -269,10 +283,38 @@ def _derive_kd2_wrap_key(passcode: bytes, salt: bytes, kind: int, memory: int, t
     raise TDataError(f"Неизвестный тип KDF в tdata: {kind}")
 
 
+def _unlock_legacy_map_key(tdata_dir: Path, passcode: str = "") -> tuple[bytes, list[int], int] | None:
+    """Fallback for older/shop single-account `tdata` folders that have `<part>/map0` or `map0` without `key_datas`."""
+    part0 = to_file_part("data")
+    for map_base in (tdata_dir / part0 / "map", tdata_dir / "map"):
+        tdf = read_tdf_file(map_base)
+        if tdf is None:
+            continue
+        with contextlib.suppress(Exception):
+            _ver, raw = tdf
+            qs = QStream(raw)
+            salt = qs.bytearray()
+            key_enc = qs.bytearray()
+            if len(salt) != 32 or not key_enc:
+                continue
+            pass_bytes = (passcode or "").encode("utf-8")
+            for pass_try in ([pass_bytes, b""] if pass_bytes else [b""]):
+                for kdf_fn in (_create_legacy_local_key, _create_local_key):
+                    with contextlib.suppress(Exception):
+                        w_key = kdf_fn(pass_try, salt)
+                        dec = decrypt_local(key_enc, w_key)
+                        if len(dec) >= 256:
+                            return dec[:256], [0], 0
+    return None
+
+
 def _unlock_key_data(tdata_dir: Path, passcode: str = "") -> tuple[bytes, list[int], int]:
-    """Read `key_datas` (or legacy `key_data`) and return `(local_key_256, account_indices, active_index)`."""
+    """Read `key_datas` (or legacy `key_data` / `map0`) and return `(local_key_256, account_indices, active_index)`."""
     tdf = read_tdf_file(tdata_dir / "key_data")
     if tdf is None:
+        legacy_res = _unlock_legacy_map_key(tdata_dir, passcode=passcode)
+        if legacy_res is not None:
+            return legacy_res
         raise TDataError(f"В папке {tdata_dir} не найден файл key_datas (аккаунт не авторизован).")
     _ver, kd_raw = tdf
     qs = QStream(kd_raw)
@@ -284,31 +326,32 @@ def _unlock_key_data(tdata_dir: Path, passcode: str = "") -> tuple[bytes, list[i
 
     wraps: list[dict[str, Any]] = []
     if not qs.at_end():
-        trailer = qs.bytearray()
-        if trailer:
-            tqs = QStream(trailer)
-            magic = tqs.u32()
-            fmt_ver = tqs.u32()
-            _committed = tqs.u32()
-            wrap_count = tqs.u32()
-            if magic == _KEY_DATA_MAGIC and fmt_ver <= 4 and wrap_count <= 8:
-                for _ in range(wrap_count):
-                    kdf_kind = tqs.u32()
-                    gen = tqs.u32()
-                    mem = tqs.u32()
-                    tm = tqs.u32()
-                    par = tqs.u32()
-                    w_salt = tqs.bytearray()
-                    w_key_enc = tqs.bytearray()
-                    wraps.append({
-                        "kind": kdf_kind,
-                        "generation": gen,
-                        "memory": mem,
-                        "time": tm,
-                        "parallel": par,
-                        "salt": w_salt,
-                        "key_enc": w_key_enc,
-                    })
+        with contextlib.suppress(Exception):
+            trailer = qs.bytearray()
+            if trailer and len(trailer) >= 16:
+                tqs = QStream(trailer)
+                magic = tqs.u32()
+                fmt_ver = tqs.u32()
+                _committed = tqs.u32()
+                wrap_count = tqs.u32()
+                if magic == _KEY_DATA_MAGIC and fmt_ver <= 4 and wrap_count <= 8:
+                    for _ in range(wrap_count):
+                        kdf_kind = tqs.u32()
+                        gen = tqs.u32()
+                        mem = tqs.u32()
+                        tm = tqs.u32()
+                        par = tqs.u32()
+                        w_salt = tqs.bytearray()
+                        w_key_enc = tqs.bytearray()
+                        wraps.append({
+                            "kind": kdf_kind,
+                            "generation": gen,
+                            "memory": mem,
+                            "time": tm,
+                            "parallel": par,
+                            "salt": w_salt,
+                            "key_enc": w_key_enc,
+                        })
 
     pass_bytes = (passcode or "").encode("utf-8")
     local_key: bytes | None = None
@@ -370,63 +413,255 @@ def _unlock_key_data(tdata_dir: Path, passcode: str = "") -> tuple[bytes, list[i
     return local_key, indices, active_idx
 
 
-def _parse_account_data_file(tdata_dir: Path, local_key: bytes, account_index: int) -> TDataAccount | None:
-    key_name = "data" if account_index == 0 else f"data#{account_index + 1}"
-    part = to_file_part(key_name)
-    tdf = read_tdf_file(tdata_dir / part)
+def _extract_user_id_from_account_map(tdata_dir: Path, local_key: bytes, part: str) -> int:
+    """Try extracting `UserId` from `lskSelfSerialized` (`0x02`) inside `tdata/<part>/maps` when `mtpAuthorization` has `userId == 0`."""
+    tdf = read_tdf_file(tdata_dir / part / "map")
     if tdf is None:
-        # Also check nested subfolder `<part>` if map only exists inside
-        return None
-    _ver, raw = tdf
-    enc_map = QStream(raw).bytearray()
-    if not enc_map:
-        return None
-    dec_map = decrypt_local(enc_map, local_key)
-    mqs = QStream(dec_map)
+        return 0
+    with contextlib.suppress(Exception):
+        _ver, raw = tdf
+        qs = QStream(raw)
+        _legacy_salt = qs.bytearray()
+        _legacy_key = qs.bytearray()
+        map_enc = qs.bytearray()
+        if not map_enc:
+            return 0
+        dec = decrypt_local(map_enc, local_key)
+        ms = QStream(dec)
+        while not ms.at_end():
+            ktype = ms.u32()
+            if ktype in (0x01, 0x03, 0x1A):  # lskDraft, lskDraftPosition, lskBotStorages
+                cnt = ms.u32()
+                ms.read_raw(int(cnt) * 16)
+            elif ktype == 0x02:  # lskSelfSerialized
+                self_ser = ms.bytearray()
+                if len(self_ser) >= 8:
+                    peer_u64 = struct.unpack(">Q", self_ser[:8])[0]
+                    uid_cand = peer_u64 & 0xFFFFFFFFFFFF
+                    if (peer_u64 >> 48) == 0 and 10_000 <= uid_cand <= 99_999_999_999:
+                        return int(uid_cand)
+                    uid32 = struct.unpack(">I", self_ser[:4])[0]
+                    if 10_000 <= uid32 <= 4_294_967_290:
+                        return int(uid32)
+                break
+            elif ktype in (0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14, 0x15, 0x18, 0x19, 0x1B, 0x1C, 0x1D):
+                ms.u64()
+            elif ktype == 0x0D:  # lskBackgroundOld
+                ms.u64()
+                ms.u64()
+            elif ktype == 0x11:  # lskStickersKeys (4 * u64)
+                ms.read_raw(32)
+            elif ktype in (0x16, 0x17):  # lskMasksKeys, lskCustomEmojiKeys (3 * u64)
+                ms.read_raw(24)
+            else:
+                break
+    return 0
 
+
+def _try_parse_mtp_auth_blob(ser: bytes) -> tuple[int, int, dict[int, bytes]] | None:
+    """Parse `Account::setMtpAuthorization(serialized)` (`main_account.cpp:378`)."""
+    if len(ser) < 16:
+        return None
+    try:
+        sqs = QStream(ser)
+        legacy_uid = sqs.i32()
+        legacy_dc = sqs.i32()
+        # Exact C++ check: ((uint64(qint32(legacyUserId)) << 32) | uint64(qint32(legacyMainDcId))) == ~uint64(0)
+        wide_check = (((legacy_uid & 0xFFFFFFFF) << 32) | (legacy_dc & 0xFFFFFFFF))
+        if wide_check == 0xFFFFFFFFFFFFFFFF or (legacy_uid == -1 and legacy_dc == -1):
+            user_id = sqs.u64()
+            main_dc_id = sqs.i32()
+        else:
+            user_id = legacy_uid if legacy_uid >= 0 else (legacy_uid & 0xFFFFFFFF)
+            main_dc_id = legacy_dc
+        keys_cnt = sqs.i32()
+        if keys_cnt < 0 or keys_cnt > 32 or sqs.remaining() < keys_cnt * 260:
+            return None
+        dc_keys: dict[int, bytes] = {}
+        for _ in range(keys_cnt):
+            k_dc = sqs.i32()
+            k_data = sqs.read_raw(256)
+            dc_keys[int(k_dc)] = k_data
+        # Optional trailing keysToDestroy list
+        if sqs.remaining() >= 4:
+            destroy_cnt = sqs.i32()
+            if destroy_cnt < 0 or destroy_cnt > 32 or sqs.remaining() != destroy_cnt * 260:
+                return None
+        elif not sqs.at_end():
+            return None
+        if not dc_keys:
+            return None
+        return int(user_id), int(main_dc_id), dc_keys
+    except Exception:
+        return None
+
+
+def _extract_mtp_from_decrypted_stream(dec_map: bytes) -> tuple[int, int, dict[int, bytes]]:
+    """Extract `(user_id, main_dc_id, dc_keys)` from decrypted `data` stream even when arbitrary `ReadSetting`
+    blocks (`dbiDcOptionsOld`, `dbiDcOptionOld`, `dbiApplicationSettings`, etc.) precede `dbiMtpAuthorization`."""
     user_id = 0
     main_dc_id = 0
     dc_keys: dict[int, bytes] = {}
 
+    # 1. Structured walk over known Storage::details::ReadSetting pre-blocks
+    mqs = QStream(dec_map)
     while not mqs.at_end():
-        block_id = mqs.u32()
-        if block_id == _DBI_MTP_AUTHORIZATION:
-            ser = mqs.bytearray()
-            sqs = QStream(ser)
-            legacy_uid = sqs.i32()
-            legacy_dc = sqs.i32()
-            if legacy_uid == -1 and legacy_dc == -1:
-                user_id = sqs.i64()
-                main_dc_id = sqs.i32()
-            else:
-                user_id = legacy_uid
-                main_dc_id = legacy_dc
-            keys_cnt = sqs.i32()
-            for _ in range(max(0, min(32, keys_cnt))):
-                k_dc = sqs.i32()
-                k_data = sqs.read_raw(256)
+        try:
+            block_id = mqs.u32()
+            if block_id == _DBI_MTP_AUTHORIZATION:
+                ser = mqs.bytearray()
+                parsed = _try_parse_mtp_auth_blob(ser)
+                if parsed is not None:
+                    return parsed
+            elif block_id == _DBI_USER:
+                raw_u = mqs.i32()
+                user_id = raw_u if raw_u >= 0 else (raw_u & 0xFFFFFFFF)
+                main_dc_id = mqs.u32()
+            elif block_id == _DBI_KEY:
+                k_dc = mqs.i32()
+                k_data = mqs.read_raw(256)
                 dc_keys[int(k_dc)] = k_data
-            break
-        elif block_id == _DBI_USER:
-            user_id = mqs.i32()
-            main_dc_id = mqs.u32()
-        elif block_id == _DBI_KEY:
-            k_dc = mqs.i32()
-            k_data = mqs.read_raw(256)
-            dc_keys[int(k_dc)] = k_data
-        else:
-            # Unknown pre-authorization block: cannot reliably skip arbitrary variable-length block, stop
+            elif block_id == 0x00:  # dbiDcOptionOldOld
+                mqs.u32()
+                mqs.qstring()
+                mqs.qstring()
+                mqs.u32()
+            elif block_id == 0x16:  # dbiDcOptionOld
+                mqs.u32()
+                mqs.i32()
+                mqs.qstring()
+                mqs.u32()
+            elif block_id in (0x37, _DBI_APPLICATION_SETTINGS):  # dbiDcOptionsOld, dbiApplicationSettings
+                mqs.bytearray()
+            elif block_id in (0x03, 0x0E, 0x13, 0x14, 0x15, 0x1E, 0x21, 0x29, 0x32, 0x4E):  # single qint32 settings
+                mqs.i32()
+            elif block_id == 0x2B:  # dbiCacheSettingsOld (i64 + i32)
+                mqs.i64()
+                mqs.i32()
+            elif block_id == 0x42:  # dbiCacheSettings (i64 + i32 + i64 + i32)
+                mqs.i64()
+                mqs.i32()
+                mqs.i64()
+                mqs.i32()
+            else:
+                break
+        except Exception:
             break
 
-    auth_key = dc_keys.get(int(main_dc_id))
-    if not auth_key and dc_keys:
-        # Fallback if main_dc_id has shift flags (e.g. 10002 -> 2)
-        base_dc = int(main_dc_id) % 1000
-        auth_key = dc_keys.get(base_dc)
-        if auth_key:
-            main_dc_id = base_dc
-    if not user_id or not auth_key or len(auth_key) != 256:
+    if dc_keys:
+        return user_id, main_dc_id, dc_keys
+
+    # 2. Universal binary scan for `_DBI_MTP_AUTHORIZATION` (`0x0000004B`) anywhere inside `dec_map`
+    tag_4b = struct.pack(">I", _DBI_MTP_AUTHORIZATION)
+    start = 0
+    n = len(dec_map)
+    while True:
+        idx = dec_map.find(tag_4b, start)
+        if idx < 0 or idx + 8 > n:
+            break
+        blen = struct.unpack(">I", dec_map[idx + 4 : idx + 8])[0]
+        if 16 <= blen <= n - (idx + 8):
+            parsed = _try_parse_mtp_auth_blob(dec_map[idx + 8 : idx + 8 + blen])
+            if parsed is not None:
+                return parsed
+        start = idx + 1
+
+    # 3. Binary scan fallback for legacy `_DBI_KEY` (`0x00000001`) + `_DBI_USER` (`0x00000002`)
+    tag_key = struct.pack(">I", _DBI_KEY)
+    pos = 0
+    while True:
+        idx = dec_map.find(tag_key, pos)
+        if idx < 0 or idx + 8 + 256 > n:
+            break
+        k_dc = struct.unpack(">i", dec_map[idx + 4 : idx + 8])[0]
+        if 1 <= (abs(k_dc) % 1000) <= 10:
+            dc_keys[int(k_dc)] = dec_map[idx + 8 : idx + 8 + 256]
+        pos = idx + 4
+    if dc_keys:
+        tag_usr = struct.pack(">I", _DBI_USER)
+        u_idx = dec_map.find(tag_usr)
+        if 0 <= u_idx <= n - 12:
+            raw_u, raw_dc = struct.unpack(">iI", dec_map[u_idx + 4 : u_idx + 12])
+            if 1 <= (raw_dc % 1000) <= 10:
+                user_id = raw_u if raw_u >= 0 else (raw_u & 0xFFFFFFFF)
+                main_dc_id = int(raw_dc)
+
+    return user_id, main_dc_id, dc_keys
+
+
+def synthetic_uid_for_auth_key(auth_key: bytes) -> int:
+    """Deterministic placeholder UID (`9000xxxxxxxx`) when `tdata` holds a valid `auth_key` with `userId == 0`
+    (resolved to the real Telegram `me.id` automatically upon first `get_me()`)."""
+    h = int.from_bytes(hashlib.sha256(auth_key).digest()[:5], "big")
+    return 900_000_000_000 + (h % 89_999_999_999)
+
+
+def is_synthetic_tdata_uid(uid: int) -> bool:
+    return 900_000_000_000 <= int(uid) < 990_000_000_000
+
+
+def _parse_account_data_file(tdata_dir: Path, local_key: bytes, account_index: int) -> TDataAccount | None:
+    key_name = "data" if account_index == 0 else f"data#{account_index + 1}"
+    part = to_file_part(key_name)
+
+    dec_candidates: list[bytes] = []
+    tdf = read_tdf_file(tdata_dir / part)
+    if tdf is not None:
+        with contextlib.suppress(Exception):
+            enc_map = QStream(tdf[1]).bytearray()
+            if enc_map:
+                dec_candidates.append(decrypt_local(enc_map, local_key))
+
+    # Fallback: legacy single-account `tdata/config` or `tdata/map` if `<part>` didn't carry MTP keys
+    if account_index == 0:
+        for legacy_name in ("config", "mtp", "data_config"):
+            ltdf = read_tdf_file(tdata_dir / legacy_name)
+            if ltdf is not None:
+                with contextlib.suppress(Exception):
+                    l_enc = QStream(ltdf[1]).bytearray()
+                    if l_enc:
+                        dec_candidates.append(decrypt_local(l_enc, local_key))
+
+    user_id = 0
+    main_dc_id = 0
+    dc_keys: dict[int, bytes] = {}
+    for dec_map in dec_candidates:
+        user_id, main_dc_id, dc_keys = _extract_mtp_from_decrypted_stream(dec_map)
+        if dc_keys:
+            break
+
+    if not dc_keys:
         return None
+
+    auth_key = dc_keys.get(int(main_dc_id))
+    if not auth_key:
+        base_dc = abs(int(main_dc_id)) % 1000 if main_dc_id else 0
+        if base_dc and base_dc in dc_keys:
+            auth_key = dc_keys[base_dc]
+            main_dc_id = base_dc
+        else:
+            # Pick first valid production DC key (1..5)
+            for cand_dc, cand_key in dc_keys.items():
+                norm_dc = abs(int(cand_dc)) % 1000
+                if 1 <= norm_dc <= 5 and len(cand_key) == 256:
+                    auth_key = cand_key
+                    main_dc_id = norm_dc
+                    break
+            if not auth_key:
+                first_dc, first_key = next(iter(dc_keys.items()))
+                auth_key = first_key
+                main_dc_id = abs(int(first_dc)) % 1000 or 2
+
+    if not auth_key or len(auth_key) != 256:
+        return None
+    if main_dc_id > 1000 or main_dc_id <= 0:
+        main_dc_id = (abs(int(main_dc_id)) % 1000) or 2
+
+    if not user_id or user_id <= 0:
+        user_id = _extract_user_id_from_account_map(tdata_dir, local_key, part)
+    if not user_id or user_id <= 0:
+        user_id = synthetic_uid_for_auth_key(auth_key)
+
     return TDataAccount(
         index=account_index,
         user_id=int(user_id),
@@ -645,25 +880,77 @@ def find_exe_near_tdata(tdata_dir: Path) -> str:
     return ""
 
 
+_GENERIC_TG_DIRS = frozenset({
+    "telegram",
+    "telegram desktop",
+    "ayugram",
+    "ayugram desktop",
+    "64gram",
+    "64gram desktop",
+    "kotatogram",
+    "kotatogram desktop",
+    "unigram",
+    "tdata",
+    "portable",
+    "app",
+    "bin",
+    "",
+})
+
+_OS_CONTAINER_DIRS = frozenset({
+    "desktop",
+    "рабочий стол",
+    "downloads",
+    "загрузки",
+    "documents",
+    "документы",
+    "roaming",
+    "local",
+    "appdata",
+    "users",
+    "program files",
+    "program files (x86)",
+})
+
+
+def is_bogus_auto_telegram_alias(alias: str | None) -> bool:
+    """Return True if `alias` was an unhelpful auto-generated generic name like `Telegram (#1)`."""
+    if not alias:
+        return False
+    return bool(re.fullmatch(r"(?i)(?:telegram(?:\s+desktop)?|ayugram|64gram|kotatogram)(?:\s*\(#\d+\))?", alias.strip()))
+
+
 def infer_alias_and_folder(tdata_dir: Path, root_dir: Path | None = None) -> tuple[str, str]:
     """Infer a sensible default alias & group folder from a portable TG directory path.
-    Example:
-      root = D:\\TGs, tdata = D:\\TGs\\Папка МЕНЫ\\МЕН 1 Иван\\tdata
-      -> alias = 'МЕН 1 Иван', folder = 'Папка МЕНЫ'
+    - `D:\\TGs\\Папка МЕНЫ\\МЕН 1 Иван\\tdata` -> alias='МЕН 1 Иван', folder='Папка МЕНЫ'
+    - `C:\\Users\\Admin\\Desktop\\т4\\Telegram\\tdata` -> alias='' (uses real TG nickname!), folder='т4'
     """
     work_dir = tdata_dir.parent.resolve()
-    alias = work_dir.name
-    if alias.lower() in ("telegram desktop", "telegram", "tdata", ""):
-        alias = ""
+    raw_name = work_dir.name.strip()
+    is_generic = raw_name.lower() in _GENERIC_TG_DIRS
+    alias = "" if is_generic else raw_name
     folder = ""
+
     if root_dir is not None:
         try:
             rel = work_dir.relative_to(root_dir.resolve())
-            if len(rel.parts) >= 2:
-                folder = rel.parts[0]
-                alias = rel.parts[-1]
+            parts = [p for p in rel.parts if p]
+            if len(parts) >= 2:
+                folder = parts[0]
+                last_p = parts[-1]
+                alias = "" if last_p.lower() in _GENERIC_TG_DIRS else last_p
+            elif len(parts) == 1 and is_generic:
+                parent_nm = work_dir.parent.name.strip()
+                if parent_nm and parent_nm.lower() not in (_GENERIC_TG_DIRS | _OS_CONTAINER_DIRS):
+                    folder = parent_nm
         except ValueError:
             pass
+
+    if not folder and is_generic:
+        parent_nm = work_dir.parent.name.strip()
+        if parent_nm and parent_nm.lower() not in (_GENERIC_TG_DIRS | _OS_CONTAINER_DIRS):
+            folder = parent_nm
+
     return alias, folder
 
 
@@ -731,7 +1018,12 @@ def write_telethon_session_from_tdata(acc: TDataAccount, session_file: Path) -> 
 
 def is_tdata_dir(p: Path) -> bool:
     try:
-        return p.is_dir() and read_tdf_file(p / "key_data") is not None
+        if not p.is_dir():
+            return False
+        if read_tdf_file(p / "key_data") is not None:
+            return True
+        part0 = to_file_part("data")
+        return read_tdf_file(p / part0 / "map") is not None or read_tdf_file(p / "map") is not None
     except OSError:
         return False
 
@@ -740,7 +1032,7 @@ def discover_tdata_folders(
     roots: list[str | Path],
     *,
     running_instances: list[Any] | None = None,
-    max_depth: int = 4,
+    max_depth: int = 6,
 ) -> list[DiscoveredTDataFolder]:
     """Scan one or more root directories (plus optional running `Telegram.exe` processes) for `tdata` folders."""
     found_by_norm: dict[str, DiscoveredTDataFolder] = {}
@@ -783,7 +1075,8 @@ def discover_tdata_folders(
         td_child = cur / "tdata"
         if is_tdata_dir(td_child):
             _register(td_child, root_ref)
-            return
+            # Do NOT early-return here: `cur` might be a parent folder that has both a stray `tdata`
+            # and nested portable Telegram subfolders (`т1`, `т2`, `т4`, ...)
         if depth >= max_depth:
             return
         try:
@@ -796,7 +1089,8 @@ def discover_tdata_folders(
                     continue
             except OSError:
                 continue
-            if entry.name.lower() in _SKIP_SCAN_DIRS or entry.name.startswith("."):
+            low_nm = entry.name.lower()
+            if low_nm == "tdata" or low_nm in _SKIP_SCAN_DIRS or entry.name.startswith("."):
                 continue
             _walk(entry, root_ref, depth + 1)
 
@@ -818,9 +1112,13 @@ def discover_tdata_folders(
         wd = str(getattr(inst, "work_dir", "") or "").strip()
         if not wd:
             continue
-        td_cand = Path(wd) / "tdata"
+        wd_p = Path(wd)
+        td_cand = wd_p if is_tdata_dir(wd_p) else (wd_p / "tdata")
         if is_tdata_dir(td_cand):
-            _register(td_cand, Path(wd).parent)
+            # If work_dir is `...\Desktop\т4\Telegram`, use `...\Desktop` as root_ref so folder='т4'
+            parent_p = wd_p.parent
+            root_hint = parent_p.parent if (wd_p.name.lower() in _GENERIC_TG_DIRS and parent_p.parent != parent_p) else parent_p
+            _register(td_cand, root_hint)
 
     return list(found_by_norm.values())
 
@@ -833,13 +1131,13 @@ def close_desktop_telegram_for_workdir(work_dir: str | Path, *, running_instance
 
     norm_target = os.path.normcase(os.path.abspath(str(work_dir)))
     procs = running_instances if running_instances is not None else discover_running_desktop_telegrams()
-    pids = [
-        int(p.os_pid)
-        for p in procs
-        if getattr(p, "work_dir", "")
-        and os.path.normcase(os.path.abspath(str(p.work_dir))) == norm_target
-        and int(getattr(p, "os_pid", 0) or 0) > 0
-    ]
+    pids: list[int] = []
+    for p in procs:
+        if getattr(p, "work_dir", "") and os.path.normcase(os.path.abspath(str(p.work_dir))) == norm_target:
+            extra = getattr(p, "all_pids", None) or [getattr(p, "os_pid", 0)]
+            for ep in extra:
+                if int(ep or 0) > 0 and int(ep) not in pids:
+                    pids.append(int(ep))
     if not pids:
         return 0
 

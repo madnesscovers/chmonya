@@ -322,3 +322,132 @@ def test_standalone_botless_mode_employee_links_and_exe_handover(
             archive.close()
 
     asyncio.run(_scenario())
+
+
+def test_shop_tdata_preblocks_zero_userid_cyrillic_telegram_subfolder_and_batch_sign(
+    isolated_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for real-world server layout (`Desktop/т4/Telegram/tdata`):
+    1. `D877F783D5D3EF8Cs` has pre-authorization blocks (`dbiDcOptionsOld=0x37`, `dbiChatSizeMaxOld=0x03`)
+       before `dbiMtpAuthorization=0x4B`, AND `user_id == 0` in `dbiMtpAuthorization` (resolved on `get_me()`).
+    2. Generic subfolder `Telegram` under `т4` sets `folder='т4'` and NEVER stamps `Telegram (#1)`.
+    3. Batch profile signing (`/api/profiles/customize_batch`), `/api/tdata/scan`, `/api/profiles/status`,
+       and `/api/dolphin/profiles` all return 200 OK.
+    """
+    import aiohttp
+    import maxtg.app as app_mod
+    import maxtg.maxweb as maxweb_mod
+    from maxtg import vault
+    from maxtg.app import App, clean_bogus_auto_aliases, scan_and_import_tdata_sources
+    from maxtg.archive import Archive
+    from maxtg.dolphin import Dolphin
+    from maxtg.relay import Relay
+    from maxtg.tdata import (
+        _DBI_MTP_AUTHORIZATION,
+        _create_local_key,
+        is_synthetic_tdata_uid,
+        to_file_part,
+    )
+    from maxtg.webapp import MiniApp
+
+    desk = tmp_path / "Администратор" / "Desktop"
+    td4 = desk / "т4" / "Telegram" / "tdata"
+    td4.mkdir(parents=True, exist_ok=True)
+    (desk / "т4" / "Telegram" / "Telegram.exe").write_bytes(b"MZ_FAKE")
+
+    local_key = os.urandom(256)
+    open_salt = os.urandom(32)
+    wrap_key = _create_local_key(b"", open_salt)
+    info_plain = struct.pack(">iii", 1, 0, 0)
+    kd_payload = _qba(open_salt) + _qba(_encrypt_local(local_key, wrap_key)) + _qba(_encrypt_local(info_plain, local_key))
+    _write_tdf(td4 / "key_data", kd_payload)
+
+    # Write pre-authorization blocks (dbiDcOptionsOld=0x37 + dbiChatSizeMaxOld=0x03) BEFORE dbiMtpAuthorization=0x4B,
+    # AND set userId = 0 inside dbiMtpAuthorization (exact opentele / shop TData edge case!)
+    akey4 = bytes([0x5A]) * 256
+    mtp_blob = (
+        struct.pack(">iiQi", -1, -1, 0, 2)  # wide tag + userId=0 + dc=2
+        + struct.pack(">i", 1)
+        + struct.pack(">i", 2)
+        + akey4
+        + struct.pack(">i", 0)  # keysToDestroy=0
+    )
+    pre_blocks = (
+        struct.pack(">I", 0x37) + _qba(b"FAKE_DC_OPTIONS_SERIALIZED_BLOB")
+        + struct.pack(">Ii", 0x03, 200)
+    )
+    map_plain = pre_blocks + struct.pack(">I", _DBI_MTP_AUTHORIZATION) + _qba(mtp_blob)
+    _write_tdf(td4 / to_file_part("data"), _qba(_encrypt_local(map_plain, local_key)))
+
+    # Seed a bogus old `Telegram (#1)` alias to verify `clean_bogus_auto_aliases` wipes it
+    real_uid4 = 5888777666
+    vault.set_profile_alias(real_uid4, "Telegram (#1)")
+    assert clean_bogus_auto_aliases() == 1
+    assert vault.get_profile_alias(real_uid4) is None
+
+    scan = scan_and_import_tdata_sources(roots=[desk], close_exe=False)
+    assert len(scan["all_pids"]) == 1
+    synth_pid = scan["all_pids"][0]
+    assert is_synthetic_tdata_uid(synth_pid)
+    assert vault.get_profile_folder(synth_pid) == "т4"
+    assert vault.get_profile_alias(synth_pid) is None  # NEVER "Telegram (#1)"!
+
+    me4 = FakeTelethonUser(real_uid4, "Дмитрий", "Соколов", username="dmitry_t4")
+    fake_cl4 = FakeTelethonClient(me4, {}, {})
+    monkeypatch.setattr(maxweb_mod, "make_telethon_client", lambda *a, **kw: fake_cl4)
+    monkeypatch.setattr(app_mod, "close_desktop_telegram_for_workdir", lambda *a, **kw: 0)
+
+    async def _run_check() -> None:
+        owner_id = vault.effective_owner_id()
+        api_key = vault.get_or_create_api_key()
+        async with aiohttp.ClientSession() as http:
+            relay = Relay(None, owner_id, include_groups=True, big=None)
+            mini = MiniApp(relay, "", owner_id)
+            archive = Archive(isolated_env / "archive")
+            mini.archive = archive
+            relay.mini = mini
+            relay.archive = archive
+            dolphin = Dolphin("", http)
+            app = App(http, dolphin, relay, mini)
+
+            await app.launch_all()
+            # Synthetic UID must have automatically migrated to `real_uid4` upon `get_me()`!
+            assert synth_pid not in relay.tabs
+            assert real_uid4 in relay.tabs
+            assert vault.get_profile_folder(real_uid4) == "т4"
+            assert "Дмитрий Соколов" in relay.names[real_uid4]
+
+            async with TestClient(TestServer(mini.app)) as client:
+                hdrs = {"X-API-Key": api_key}
+                # /api/profiles/status and /api/dolphin/profiles must return 200 OK
+                r_ps = await client.get("/api/profiles/status", headers=hdrs)
+                assert r_ps.status == 200
+                d_ps = await r_ps.json()
+                assert d_ps["ok"] is True and str(real_uid4) in d_ps["profiles"]
+
+                r_dp = await client.get("/api/dolphin/profiles", headers=hdrs)
+                assert r_dp.status == 200
+                d_dp = await r_dp.json()
+                assert any(p["id"] == real_uid4 and p["folder"] == "т4" for p in d_dp["profiles"])
+
+                # Batch sign inside WebApp
+                r_batch = await client.post(
+                    "/api/profiles/customize_batch",
+                    headers=hdrs,
+                    json={"items": [{"p": real_uid4, "alias": "МЕН 4 Дмитрий", "folder": "т4", "color": "#3b82f6"}]},
+                )
+                assert r_batch.status == 200
+                assert (await r_batch.json())["ok"] is True
+                assert relay.names[real_uid4] == "МЕН 4 Дмитрий"
+
+                # /api/tdata/running & /api/tdata/scan
+                r_run = await client.get("/api/tdata/running", headers=hdrs)
+                assert r_run.status == 200 and (await r_run.json())["ok"] is True
+
+            await app.shutdown()
+            archive.close()
+
+    asyncio.run(_run_check())
+

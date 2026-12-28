@@ -67,6 +67,8 @@ from maxtg.tdata import (
     TDataPasscodeRequired,
     close_desktop_telegram_for_workdir,
     discover_tdata_folders,
+    is_bogus_auto_telegram_alias,
+    is_synthetic_tdata_uid,
     launch_desktop_telegram,
     read_tdata_accounts,
     write_telethon_session_from_tdata,
@@ -507,6 +509,16 @@ def _wipe_database(relay: Any = None) -> int:
     return removed
 
 
+def clean_bogus_auto_aliases() -> int:
+    """Clear old auto-generated generic aliases like `Telegram (#1)` so real Telegram nicknames show up."""
+    cleaned = 0
+    for pid, al in list(vault.get_profile_aliases().items()):
+        if is_bogus_auto_telegram_alias(al):
+            vault.set_profile_alias(pid, None)
+            cleaned += 1
+    return cleaned
+
+
 def import_tdata_accounts_to_disk(
     path: str | Path,
     *,
@@ -561,14 +573,17 @@ def import_tdata_accounts_to_disk(
         if not existed_before:
             new_pids.append(uid)
 
-        # Preserve any user-customized alias/folder/proxy; fill sensible defaults from folder tree & tdata/settingss
+        # Preserve any user-customized alias/folder/proxy; clear generic `Telegram (#1)` auto-aliases
         cur_alias = vault.get_profile_alias(uid)
+        if is_bogus_auto_telegram_alias(cur_alias):
+            vault.set_profile_alias(uid, None)
+            cur_alias = None
         eff_alias = cur_alias or (
             (default_alias if len(accounts) == 1 else f"{default_alias} (#{acc.index + 1})")
             if default_alias
             else acc.suggested_alias
         )
-        if eff_alias and not cur_alias:
+        if eff_alias and not cur_alias and not is_bogus_auto_telegram_alias(eff_alias):
             vault.set_profile_alias(uid, eff_alias)
 
         cur_folder = vault.get_profile_folder(uid)
@@ -833,6 +848,48 @@ class App:
                 await tab.close()
             return f"❌ {default_name}: {err_txt}"
 
+        # If `p_int` was a synthetic placeholder UID (`userId == 0` in tdata), migrate to real `tab.me_id`
+        if tab.me_id and int(tab.me_id) > 0 and int(tab.me_id) != p_int and is_synthetic_tdata_uid(p_int):
+            real_uid = int(tab.me_id)
+            logger.info("[TG] Разрешён реальный Telegram ID %s для сессии %s (%s)", real_uid, p_int, tab.native_name)
+            with contextlib.suppress(Exception):
+                await tab.close()
+            real_sess = session_path_for_pid(real_uid)
+            real_sess.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                shutil.copy2(sess_path, real_sess)
+            for ext in ("", "-journal", "-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    Path(str(sess_path) + ext).unlink(missing_ok=True)
+            if alias and not vault.get_profile_alias(real_uid):
+                vault.set_profile_alias(real_uid, alias)
+            vault.set_profile_alias(p_int, None)
+            if folder and not vault.get_profile_folder(real_uid):
+                vault.set_profile_folder(real_uid, folder)
+            vault.set_profile_folder(p_int, None)
+            if proxy_spec and not vault.get_profile_proxy(real_uid):
+                vault.set_profile_proxy(real_uid, proxy_spec)
+            vault.set_profile_proxy(p_int, None)
+            col_old = vault.get_profile_color(p_int)
+            if col_old and not vault.get_profile_color(real_uid):
+                vault.set_profile_color(real_uid, col_old)
+            vault.set_profile_color(p_int, None)
+            exe_old = vault.get_profile_exe_paths().get(p_int)
+            if exe_old and not vault.get_profile_exe_paths().get(real_uid):
+                vault.set_profile_exe_path(real_uid, exe_old)
+            vault.set_profile_exe_path(p_int, None)
+            from maxtg.dolphin import remove_account_meta
+            save_account_meta(real_uid, **meta)
+            remove_account_meta(p_int)
+            sel_cur = vault.get_selected_profiles()
+            if sel_cur and p_int in sel_cur:
+                sel_cur.discard(p_int)
+                sel_cur.add(real_uid)
+                vault.set_selected_profiles(sel_cur)
+            self.state.pop(p_int, None)
+            self.problems.pop(p_int, None)
+            return await self.attach_account(real_uid)
+
         # Persist fresh native Telegram info WITHOUT altering the user's real Telegram profile!
         save_account_meta(
             p_int,
@@ -915,23 +972,27 @@ class App:
             self._bg_tasks.append(asyncio.create_task(self._desktop_handover_loop(), name="desktop-handover"))
 
     async def _tdata_watch_loop(self) -> None:
-        """Periodically scan configured `tdata_roots` for newly added portable Telegram folders."""
+        """Periodically scan configured `tdata_roots` and running portable `Telegram.exe` instances for new accounts."""
         while not self._stop_ev.is_set():
             try:
                 await asyncio.wait_for(self._stop_ev.wait(), timeout=15.0)
                 break
             except asyncio.TimeoutError:
                 pass
-            if not vault.get_tdata_auto_scan() or not vault.get_tdata_roots():
+            if not vault.get_tdata_auto_scan():
+                continue
+            has_roots = bool(vault.get_tdata_roots())
+            inc_run = "pytest" not in sys.modules
+            if not has_roots and not inc_run:
                 continue
             try:
                 res = await asyncio.to_thread(
                     scan_and_import_tdata_sources,
-                    include_running=False,
+                    include_running=inc_run,
                     skip_workdirs=set(self._manual_desktop_pids.values()),
                 )
                 if res.get("new_pids"):
-                    logger.info("[tdata] Авто-подхват новых папок ТГ: найдено %d новых аккаунтов (%s)", len(res["new_pids"]), res["new_pids"])
+                    logger.info("[tdata] Авто-подхват новых ТГ: найдено %d новых аккаунтов (%s)", len(res["new_pids"]), res["new_pids"])
                     await self.refresh_profiles()
             except Exception:
                 logger.debug("[tdata] Ошибка фонового авто-сканирования папок tdata", exc_info=True)
@@ -977,14 +1038,41 @@ class App:
             except Exception:
                 logger.debug("[handover] Ошибка мониторинга окон Telegram.exe", exc_info=True)
 
-    async def sync_tdata(self, *, include_running: bool = False) -> dict[str, Any]:
+    async def sync_tdata(self, *, include_running: bool = True, extra_roots: list[str] | None = None) -> dict[str, Any]:
+        clean_bogus_auto_aliases()
+        roots = list(vault.get_tdata_roots())
+        for er in (extra_roots or []):
+            if er and er not in roots:
+                roots.append(er)
         res = await asyncio.to_thread(
             scan_and_import_tdata_sources,
+            roots=roots,
             include_running=include_running,
             skip_workdirs=set(self._manual_desktop_pids.values()),
         )
         await self.refresh_profiles()
         return res
+
+    async def delete_profile(self, pid: int) -> dict[str, Any]:
+        """Disconnect `pid` and remove its local `.session` + metadata (without touching native `tdata` or `archive.db`)."""
+        from maxtg.dolphin import remove_account_meta
+
+        p_int = int(pid)
+        await self.close_profile(p_int, remove_from_selected=True)
+        async with self._lock:
+            self.relay.names.pop(p_int, None)
+            self.relay.folders.pop(p_int, None)
+            self.state.pop(p_int, None)
+            self.problems.pop(p_int, None)
+            self._manual_desktop_pids.pop(p_int, None)
+            sp = session_path_for_pid(p_int)
+            for ext in ("", "-journal", "-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    Path(str(sp) + ext).unlink(missing_ok=True)
+            remove_account_meta(p_int)
+            vault.set_profile_alias(p_int, None)
+            self._sync_profile_statuses()
+        return {"ok": True, "p": p_int}
 
     async def open_native_desktop_window(self, pid: int) -> dict[str, Any]:
         """Pause TG-Desktop's MTProto socket for `pid`, launch `Telegram.exe`, and auto-resume once closed."""
@@ -1015,11 +1103,13 @@ class App:
         return {"ok": True, "os_pid": os_pid, "message": f"🪟 Открыт Telegram.exe для «{nm}» (профиль вернётся в прогу автоматически после закрытия окна)"}
 
     async def launch_all(self) -> None:
-        if vault.get_tdata_auto_scan() and vault.get_tdata_roots():
+        clean_bogus_auto_aliases()
+        inc_run = "pytest" not in sys.modules
+        if vault.get_tdata_auto_scan() and (vault.get_tdata_roots() or inc_run):
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(
                     scan_and_import_tdata_sources,
-                    include_running=False,
+                    include_running=inc_run,
                     skip_workdirs=set(self._manual_desktop_pids.values()),
                 )
         async with self._lock:

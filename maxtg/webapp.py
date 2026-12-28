@@ -631,6 +631,10 @@ class MiniApp:
         r.add_get("/api/profile_colors", self.api_profile_colors_get)
         r.add_post("/api/profile_colors", self.api_profile_colors_set)
         r.add_post("/api/profile/customize", self.profile_customize)
+        r.add_post("/api/profiles/customize_batch", self.profiles_customize_batch)
+        r.add_post("/api/profile/delete", self.api_profile_delete)
+        r.add_get("/api/tdata/running", self.api_tdata_running)
+        r.add_post("/api/tdata/scan", self.api_tdata_scan)
         r.add_get("/api/archive/folders_summary", self.api_archive_folders_summary)
         r.add_get("/api/archive/export_folder", self.api_archive_export_folder)
         r.add_post("/api/archive/send_folder_tg", self.api_archive_send_folder_tg)
@@ -3996,7 +4000,8 @@ class MiniApp:
         self._admin_only(request)
         from maxtg.app import LOG_DIR
         idx = _int(request.query.get("f")) or 0
-        path = LOG_DIR / ("max2tg.log" if idx <= 0 else f"max2tg.log.{idx}")
+        base_log = "tg_desktop.log" if (LOG_DIR / "tg_desktop.log").is_file() else "max2tg.log"
+        path = LOG_DIR / (base_log if idx <= 0 else f"{base_log}.{idx}")
         n = max(10, min(20000, _int(request.query.get("n")) or 500))
         q = (request.query.get("q") or "").strip()
         lvl = (request.query.get("lvl") or "").strip().upper()
@@ -4013,7 +4018,7 @@ class MiniApp:
 
         files = []
         try:
-            for p in sorted(LOG_DIR.glob("max2tg.log*")):
+            for p in sorted(list(LOG_DIR.glob("tg_desktop.log*")) + list(LOG_DIR.glob("max2tg.log*"))):
                 st = p.stat()
                 files.append(f"{p.name} {st.st_size // 1024} KB {time.strftime('%d.%m %H:%M:%S', time.localtime(st.st_mtime))}")
         except Exception:  # noqa: BLE001
@@ -4041,7 +4046,7 @@ class MiniApp:
         allowed_names: list[str] | None = None,
     ) -> list[str]:
         from maxtg.app import LOG_DIR
-        path = LOG_DIR / "max2tg.log"
+        path = (LOG_DIR / "tg_desktop.log") if (LOG_DIR / "tg_desktop.log").is_file() else (LOG_DIR / "max2tg.log")
         if not path.is_file():
             return []
         try:
@@ -4957,7 +4962,12 @@ class MiniApp:
 
             snap = await asyncio.to_thread(_snap_call)
             stealth_pids = vault.get_stealth_bot_profiles()
-            for pid, info in snap.items():
+            snap_items = (
+                snap.items()
+                if isinstance(snap, dict)
+                else [(int(item.get("id") or item.get("p")), item) for item in (snap or []) if isinstance(item, dict) and (item.get("id") or item.get("p"))]
+            )
+            for pid, info in snap_items:
                 if int(pid) in stealth_pids:
                     continue
                 row_info = dict(info)
@@ -5147,6 +5157,10 @@ class MiniApp:
         dolphin_error = ""
         fetched_from_dolphin = False
         force_refresh = request.query.get("refresh") in ("1", "true", "yes")
+        if force_refresh and can_manage and self.controller is not None and hasattr(self.controller, "sync_tdata"):
+            with contextlib.suppress(Exception):
+                await self.controller.sync_tdata(include_running=True)
+                self._dolphin_profiles_cache = None
         dolphin_obj = getattr(self.controller, "dolphin", None) if self.controller else None
         created_http = None
         try:
@@ -5408,9 +5422,16 @@ class MiniApp:
             p_tags = tags_list_map.get(pid)
             if not p_tags and getattr(p, "tags", None):
                 p_tags = vault.extract_preset_tags_from_dolphin(p.tags)
+            p_alias = vault.get_profile_alias(pid) or ""
+            p_native = (getattr(tab, "native_name", "") if tab is not None else "") or str(getattr(p, "native_name", "") or "")
+            p_color = vault.get_profile_color(pid) or ""
             profiles_out.append({
                 "id": pid,
-                "name": str(p.name or pid),
+                "name": str(p_alias or (tab.name if tab is not None else "") or p.name or pid),
+                "alias": p_alias,
+                "native_name": p_native,
+                "color": p_color,
+                "source": str(getattr(p, "source", "") or ""),
                 "folder": str(p.folder_name or ""),
                 "selected": bool(selected),
                 "online": bool(online),
@@ -10043,6 +10064,53 @@ class MiniApp:
             "palette": [list(x) for x in vault.PROFILE_COLOR_PALETTE],
         })
 
+    async def _apply_single_profile_customization(self, p_int: int, item: dict[str, Any]) -> dict[str, Any]:
+        from maxtg.dolphin import load_accounts_meta, save_account_meta
+
+        if "alias" in item:
+            al_val = str(item.get("alias") or "").strip()
+            vault.set_profile_alias(p_int, al_val or None)
+        if "folder" in item:
+            fl_val = str(item.get("folder") or "").strip()
+            vault.set_profile_folder(p_int, fl_val or None)
+            save_account_meta(p_int, folder=fl_val)
+        if "color" in item:
+            c_val = str(item.get("color") or "").strip()
+            vault.set_profile_color(p_int, c_val if c_val else None)
+            if c_val and not vault.get_profile_colors_enabled():
+                vault.set_profile_colors_enabled(True)
+        if "proxy" in item:
+            px_val = str(item.get("proxy") or "").strip()
+            vault.set_profile_proxy(p_int, px_val or None)
+            save_account_meta(p_int, proxy=px_val)
+
+        tab = self.relay.tabs.get(p_int) if self.relay else None
+        meta = load_accounts_meta().get(p_int) or {}
+        alias_now = vault.get_profile_alias(p_int)
+        native_now = (getattr(tab, "native_name", "") if tab is not None else "") or str(meta.get("native_name") or "")
+        eff_name = alias_now or (tab.name if tab is not None else "") or native_now or f"TG {p_int}"
+        eff_folder = vault.get_profile_folder(p_int) or str(meta.get("folder") or "").strip() or None
+        if tab is not None:
+            tab.folder = eff_folder
+        if self.relay is not None:
+            self.relay.names[p_int] = eff_name
+            if eff_folder:
+                self.relay.folders[p_int] = eff_folder
+            else:
+                self.relay.folders.pop(p_int, None)
+        if self.archive is not None:
+            me_now = getattr(tab, "me_id", None) if tab is not None else p_int
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.archive.account, p_int, eff_name, me_now, eff_folder)
+        return {
+            "p": p_int,
+            "name": eff_name,
+            "alias": alias_now or "",
+            "native_name": native_now,
+            "folder": eff_folder or "",
+            "color": vault.get_profile_color(p_int),
+        }
+
     async def profile_customize(self, request: web.Request) -> web.Response:
         """Update local signature (alias), folder, optional color, and/or proxy of a Telegram profile
         without EVER altering the profile's real nickname inside Telegram itself."""
@@ -10053,53 +10121,131 @@ class MiniApp:
         if "colors_enabled" in body:
             vault.set_profile_colors_enabled(bool(body.get("colors_enabled")))
         pid = _int(body.get("p") if "p" in body else body.get("pid"))
-        eff_name = ""
-        eff_folder = None
+        res_item: dict[str, Any] = {"p": pid, "name": "", "alias": "", "folder": "", "color": None}
         if pid:
-            p_int = int(pid)
-            if "alias" in body:
-                vault.set_profile_alias(p_int, str(body.get("alias") or "").strip())
-            if "folder" in body:
-                vault.set_profile_folder(p_int, str(body.get("folder") or "").strip())
-            if "color" in body:
-                c_val = str(body.get("color") or "").strip()
-                vault.set_profile_color(p_int, c_val if c_val else None)
-                if c_val and "colors_enabled" not in body and not vault.get_profile_colors_enabled():
-                    vault.set_profile_colors_enabled(True)
-            if "proxy" in body:
-                vault.set_profile_proxy(p_int, str(body.get("proxy") or "").strip())
-
-            tab = self.relay.tabs.get(p_int) if self.relay else None
-            alias_now = vault.get_profile_alias(p_int)
-            native_now = (getattr(tab, "native_name", "") if tab is not None else "") or ""
-            eff_name = alias_now or (tab.name if tab is not None else "") or native_now or self.relay.names.get(p_int, str(p_int))
-            eff_folder = vault.get_profile_folder(p_int) or None
-            if self.relay is not None:
-                self.relay.names[p_int] = eff_name
-                if eff_folder:
-                    self.relay.folders[p_int] = eff_folder
-                else:
-                    self.relay.folders.pop(p_int, None)
-            if self.archive is not None:
-                me_now = getattr(tab, "me_id", None) if tab is not None else p_int
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self.archive.account, p_int, eff_name, me_now, eff_folder)
+            res_item = await self._apply_single_profile_customization(int(pid), body)
 
         self._accounts_resp_cache.clear()
         self._dolphin_profiles_cache = None
+        self._profiles_status_resp_cache = None
         self._unread_resp_cache.clear()
         self._list_resp_cache.clear()
         self.notify(0, 0)
         return web.json_response({
             "ok": True,
-            "p": pid,
-            "name": eff_name,
-            "alias": vault.get_profile_alias(int(pid)) if pid else "",
-            "folder": eff_folder or "",
-            "color": vault.get_profile_color(int(pid)) if pid else None,
+            **res_item,
             "profile_colors": {str(k): v for k, v in vault.get_profile_colors().items()},
             "profile_colors_enabled": vault.get_profile_colors_enabled(),
         })
+
+    async def profiles_customize_batch(self, request: web.Request) -> web.Response:
+        """Batch-save local signatures (`alias`), `folder`, and `color` for multiple profiles at once from WebApp."""
+        self._check(request)
+        if not vault.is_admin(self._uid(request)):
+            raise web.HTTPForbidden(text="admin only")
+        body = await request.json()
+        if "colors_enabled" in body:
+            vault.set_profile_colors_enabled(bool(body.get("colors_enabled")))
+        items = body.get("items") or []
+        updated: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            pid = _int(it.get("p") if "p" in it else it.get("pid"))
+            if pid:
+                updated.append(await self._apply_single_profile_customization(int(pid), it))
+        self._accounts_resp_cache.clear()
+        self._dolphin_profiles_cache = None
+        self._profiles_status_resp_cache = None
+        self._unread_resp_cache.clear()
+        self._list_resp_cache.clear()
+        self.notify(0, 0)
+        return web.json_response({
+            "ok": True,
+            "updated": updated,
+            "count": len(updated),
+            "profile_colors": {str(k): v for k, v in vault.get_profile_colors().items()},
+            "profile_colors_enabled": vault.get_profile_colors_enabled(),
+        })
+
+    async def api_profile_delete(self, request: web.Request) -> web.Response:
+        """Remove a disconnected/logged-out local session from TG-Desktop via WebApp (admin only)."""
+        self._check(request)
+        self._admin_only(request)
+        body = await request.json()
+        pid = _int(body.get("p") if "p" in body else body.get("pid"))
+        if not pid:
+            raise web.HTTPBadRequest(text="pid?")
+        if self.controller is not None and hasattr(self.controller, "delete_profile"):
+            res = await self.controller.delete_profile(int(pid))
+        else:
+            from maxtg.dolphin import remove_account_meta, session_path_for_pid
+            sp = session_path_for_pid(int(pid))
+            for ext in ("", "-journal", "-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    Path(str(sp) + ext).unlink(missing_ok=True)
+            remove_account_meta(int(pid))
+            res = {"ok": True, "p": int(pid)}
+        self._accounts_resp_cache.clear()
+        self._dolphin_profiles_cache = None
+        self._profiles_status_resp_cache = None
+        self._unread_resp_cache.clear()
+        self._list_resp_cache.clear()
+        self.notify(0, 0)
+        return web.json_response(res)
+
+    async def api_tdata_running(self, request: web.Request) -> web.Response:
+        """List all running `Telegram.exe` processes discovered on the Windows host + watched `tdata_roots`."""
+        self._check(request)
+        self._admin_only(request)
+        from maxtg.dolphin import discover_running_desktop_telegrams
+        from maxtg.tdata import is_tdata_dir
+
+        procs = await asyncio.to_thread(discover_running_desktop_telegrams)
+        items = []
+        for p in procs:
+            wd = Path(p.work_dir) if p.work_dir else None
+            has_td = bool(wd and (is_tdata_dir(wd) or is_tdata_dir(wd / "tdata")))
+            items.append({
+                "os_pid": p.os_pid,
+                "exe_path": p.exe_path,
+                "work_dir": p.work_dir,
+                "folder_label": p.folder_label,
+                "window_title": p.window_title,
+                "has_tdata": has_td,
+            })
+        return web.json_response({
+            "ok": True,
+            "running_count": len(items),
+            "running": items,
+            "tdata_roots": vault.get_tdata_roots(),
+        })
+
+    async def api_tdata_scan(self, request: web.Request) -> web.Response:
+        """Scan running `Telegram.exe` processes and `tdata_roots`, import all `tdata` accounts, and connect them live."""
+        self._check(request)
+        self._admin_only(request)
+        body: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            body = await request.json()
+        inc_running = bool(body.get("include_running", True))
+        extra_roots = [str(x).strip() for x in (body.get("roots") or []) if str(x).strip()]
+        if body.get("add_roots"):
+            for er in extra_roots:
+                vault.add_tdata_root(er)
+        if self.controller is not None and hasattr(self.controller, "sync_tdata"):
+            res = await self.controller.sync_tdata(include_running=inc_running, extra_roots=extra_roots)
+        else:
+            from maxtg.app import scan_and_import_tdata_sources
+            roots = list(vault.get_tdata_roots()) + [r for r in extra_roots if r not in vault.get_tdata_roots()]
+            res = await asyncio.to_thread(scan_and_import_tdata_sources, roots=roots, include_running=inc_running)
+        self._accounts_resp_cache.clear()
+        self._dolphin_profiles_cache = None
+        self._profiles_status_resp_cache = None
+        self._unread_resp_cache.clear()
+        self._list_resp_cache.clear()
+        self.notify(0, 0)
+        return web.json_response({"ok": True, **res})
 
     async def api_archive_folders_summary(self, request: web.Request) -> web.Response:
         """List all Dolphin folders with profile/client/chat/message counts and assigned colors."""
