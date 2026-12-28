@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import struct
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from telethon.crypto import AES
+from telethon.sessions import SQLiteSession
+
+from tests.test_tg_desktop import FakeTelethonClient, FakeTelethonMessage, FakeTelethonUser, isolated_env  # noqa: F401
+
+
+def _qba(raw: bytes | None) -> bytes:
+    if raw is None:
+        return struct.pack(">I", 0xFFFFFFFF)
+    return struct.pack(">I", len(raw)) + raw
+
+
+def _qstr(s: str) -> bytes:
+    if not s:
+        return struct.pack(">I", 0xFFFFFFFF)
+    enc = s.encode("utf-16-be")
+    return struct.pack(">I", len(enc)) + enc
+
+
+def _encrypt_local(plain: bytes, key256: bytes) -> bytes:
+    from maxtg.tdata import _prepare_aes_oldmtp
+
+    body = struct.pack("<I", len(plain)) + plain
+    rem = len(body) % 16
+    if rem:
+        body += os.urandom(16 - rem)
+    msg_key = hashlib.sha1(body).digest()[:16]
+    aes_key, aes_iv = _prepare_aes_oldmtp(key256, msg_key, send=False)
+    return msg_key + AES.encrypt_ige(body, aes_key, aes_iv)
+
+
+def _write_tdf(base_path: Path, payload: bytes, version: int = 7005004) -> Path:
+    md5_dig = hashlib.md5(payload + struct.pack("<ii", len(payload), version) + b"TDF$").digest()
+    raw = b"TDF$" + struct.pack("<i", version) + payload + md5_dig
+    out_file = Path(str(base_path) + "s")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_bytes(raw)
+    return out_file
+
+
+def _build_synthetic_tdata(
+    tdata_dir: Path,
+    accounts: list[tuple[int, int, bytes]],
+    *,
+    passcode_kd2: str = "",
+    proxy_cfg: tuple[int, str, int, str, str] | None = None,
+) -> None:
+    """Create a realistic encrypted Telegram Desktop `tdata` directory on disk.
+    `accounts`: list of `(user_id_64, main_dc_id, auth_key_256)`
+    `proxy_cfg`: `(ptype_id, host, port, user, password)` where `1=socks5, 2=http, 3=mtproto`
+    """
+    from maxtg.tdata import (
+        _DBI_APPLICATION_SETTINGS,
+        _DBI_MTP_AUTHORIZATION,
+        _KDF_ARGON2ID,
+        _KEY_DATA_MAGIC,
+        _create_local_key,
+        to_file_part,
+    )
+
+    tdata_dir.mkdir(parents=True, exist_ok=True)
+    local_key = os.urandom(256)
+    open_salt = os.urandom(32)
+
+    # infoEncrypted: count + indices + active_index
+    info_plain = struct.pack(">i", len(accounts))
+    for idx in range(len(accounts)):
+        info_plain += struct.pack(">i", idx)
+    info_plain += struct.pack(">i", 0)
+    info_enc = _encrypt_local(info_plain, local_key)
+
+    if not passcode_kd2:
+        wrap_key = _create_local_key(b"", open_salt)
+        open_key_enc = _encrypt_local(local_key, wrap_key)
+        kd_payload = _qba(open_salt) + _qba(open_key_enc) + _qba(info_enc)
+    else:
+        w_salt = os.urandom(32)
+        mem_kib = 1024
+        t_cost = 2
+        par = 1
+        wrap_key = Argon2id(
+            salt=w_salt,
+            length=256,
+            iterations=t_cost,
+            lanes=par,
+            memory_cost=mem_kib,
+        ).derive(passcode_kd2.encode("utf-8"))
+        w_key_enc = _encrypt_local(local_key, wrap_key)
+        trailer = (
+            struct.pack(">IIII", _KEY_DATA_MAGIC, 1, 1, 1)
+            + struct.pack(">IIIII", _KDF_ARGON2ID, 1, mem_kib, t_cost, par)
+            + _qba(w_salt)
+            + _qba(w_key_enc)
+        )
+        kd_payload = _qba(open_salt) + _qba(None) + _qba(info_enc) + _qba(trailer)
+
+    _write_tdf(tdata_dir / "key_data", kd_payload)
+
+    for idx, (uid, dc_id, akey) in enumerate(accounts):
+        key_name = "data" if idx == 0 else f"data#{idx + 1}"
+        part = to_file_part(key_name)
+        mtp_blob = (
+            struct.pack(">iiqi", -1, -1, int(uid), int(dc_id))
+            + struct.pack(">i", 1)
+            + struct.pack(">i", int(dc_id))
+            + akey
+        )
+        map_plain = struct.pack(">I", _DBI_MTP_AUTHORIZATION) + _qba(mtp_blob)
+        map_enc = _encrypt_local(map_plain, local_key)
+        _write_tdf(tdata_dir / part, _qba(map_enc))
+
+    if proxy_cfg is not None:
+        ptype_id, host, port, user, pwd = proxy_cfg
+        s_salt = os.urandom(32)
+        s_key = _create_local_key(b"", s_salt)
+        px_item = struct.pack(">i", ptype_id) + _qstr(host) + struct.pack(">i", port) + _qstr(user) + _qstr(pwd)
+        proxy_settings_blob = (
+            struct.pack(">iii", 0, 0, 1)  # tryIPv6=0, useProxyForCalls=0, settings=1 (Enabled)
+            + _qba(px_item)
+            + struct.pack(">i", 1)
+            + _qba(px_item)
+            + struct.pack(">iii", 1, 0, 15)
+            + struct.pack(">i", 0)
+        )
+        # Embed Core::SettingsProxy inside dbiApplicationSettings surrounded by other fake setting tags
+        app_ser = b"\x00\x00\x00\x11\x00\x00\x00\x01" + _qba(proxy_settings_blob) + b"\x00\x00\x00\x22\x00\x00\x00\x00"
+        settings_plain = struct.pack(">I", _DBI_APPLICATION_SETTINGS) + _qba(app_ser)
+        settings_enc = _encrypt_local(settings_plain, s_key)
+        _write_tdf(tdata_dir / "settings", _qba(s_salt) + _qba(settings_enc))
+
+
+def test_direct_tdata_multiaccount_proxy_and_sqlite_session(isolated_env: Path, tmp_path: Path) -> None:
+    from maxtg import vault
+    from maxtg.app import scan_and_import_tdata_sources
+    from maxtg.dolphin import load_accounts_meta, session_path_for_pid
+    from maxtg.tdata import TDESKTOP_API_HASH, TDESKTOP_API_ID
+
+    root_dir = tmp_path / "ServerTelegrams"
+    work_dir = root_dir / "Папка МЕНЫ" / "МЕН 1 Светлый"
+    (work_dir / "Telegram.exe").parent.mkdir(parents=True, exist_ok=True)
+    (work_dir / "Telegram.exe").write_bytes(b"MZ_FAKE_EXE")
+
+    uid1, dc1, key1 = 6123456789, 2, bytes([0x41]) * 256
+    uid2, dc2, key2 = 7987654321, 4, bytes([0x7B]) * 256
+
+    _build_synthetic_tdata(
+        work_dir / "tdata",
+        [(uid1, dc1, key1), (uid2, dc2, key2)],
+        proxy_cfg=(1, "45.82.153.4", 50100, "pxuser", "pxpass"),
+    )
+
+    res = scan_and_import_tdata_sources(roots=[root_dir], close_exe=False)
+    assert res["ok"] is True
+    assert set(res["all_pids"]) == {uid1, uid2}
+    assert set(res["new_pids"]) == {uid1, uid2}
+
+    # Verify generated Telethon SQLite .session files match exact DC + 256-byte auth_key
+    for uid, want_dc, want_key, want_idx in ((uid1, dc1, key1, 1), (uid2, dc2, key2, 2)):
+        sf = session_path_for_pid(uid)
+        assert sf.is_file()
+        loaded = SQLiteSession(str(sf)[:-8])
+        try:
+            assert loaded.dc_id == want_dc
+            assert loaded.auth_key is not None
+            assert loaded.auth_key.key == want_key
+        finally:
+            loaded.close()
+
+        meta = load_accounts_meta()[uid]
+        assert meta["source"] == "tdata"
+        assert meta["api_id"] == TDESKTOP_API_ID
+        assert meta["api_hash"] == TDESKTOP_API_HASH
+        assert meta["exe_path"].endswith("Telegram.exe")
+        assert vault.get_profile_folder(uid) == "Папка МЕНЫ"
+        assert vault.get_profile_alias(uid) == f"МЕН 1 Светлый (#{want_idx})"
+        assert vault.get_profile_proxy(uid) == "socks5://pxuser:pxpass@45.82.153.4:50100"
+
+
+def test_tdata_kd2_argon2id_local_passcode(tmp_path: Path) -> None:
+    from maxtg.tdata import TDataPasscodeRequired, read_tdata_accounts
+
+    td_dir = tmp_path / "PinnedTG" / "tdata"
+    uid = 5111222333
+    akey = bytes((i % 256 for i in range(256)))
+    _build_synthetic_tdata(td_dir, [(uid, 2, akey)], passcode_kd2="7788")
+
+    with pytest.raises(TDataPasscodeRequired):
+        read_tdata_accounts(td_dir)
+
+    with pytest.raises(TDataPasscodeRequired):
+        read_tdata_accounts(td_dir, passcode="0000")
+
+    accs = read_tdata_accounts(td_dir, passcode="7788")
+    assert len(accs) == 1
+    assert accs[0].user_id == uid
+    assert accs[0].main_dc_id == 2
+    assert accs[0].auth_key == akey
+
+
+def test_standalone_botless_mode_employee_links_and_exe_handover(
+    isolated_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import maxtg.app as app_mod
+    import maxtg.maxweb as maxweb_mod
+    from maxtg import vault
+    from maxtg.app import App, import_tdata_accounts_to_disk
+    from maxtg.archive import Archive
+    from maxtg.dolphin import Dolphin
+    from maxtg.relay import Relay
+    from maxtg.tdata import TDESKTOP_API_HASH, TDESKTOP_API_ID
+    from maxtg.webapp import MiniApp, make_web_token
+
+    # Remove TG_BOT_TOKEN and TG_OWNER_ID completely — pure standalone mode without entering Telegram!
+    vault.delete(vault.TG_BOT_TOKEN)
+    vault.delete(vault.TG_OWNER_ID)
+    assert vault.missing() == []
+    owner_id = vault.effective_owner_id()
+    assert owner_id == vault.STANDALONE_OWNER_ID
+
+    work_dir = tmp_path / "TGs" / "Отдел Аня" / "Аня Профиль 1"
+    (work_dir / "Telegram.exe").parent.mkdir(parents=True, exist_ok=True)
+    (work_dir / "Telegram.exe").write_bytes(b"MZ_FAKE_EXE")
+    pid1 = 6555444333
+    lead_id = 444999111
+    _build_synthetic_tdata(work_dir / "tdata", [(pid1, 2, bytes([0x33]) * 256)])
+
+    imp = import_tdata_accounts_to_disk(work_dir / "tdata", root_dir=tmp_path / "TGs", close_exe=False)
+    assert imp["imported_pids"] == [pid1]
+    assert vault.get_profile_folder(pid1) == "Отдел Аня"
+
+    # Create 2 standalone employees WITHOUT Telegram IDs:
+    emp_anya = vault.create_standalone_employee("Менеджер Аня", folders=["Отдел Аня"])
+    emp_boris = vault.create_standalone_employee("Менеджер Борис", folders=["Чужой отдел"])
+    assert vault.user_accounts(emp_anya) == {pid1}
+    assert vault.user_accounts(emp_boris) == set()
+
+    captured_api_creds: dict[str, Any] = {}
+    me_user = FakeTelethonUser(pid1, "Елена", "Волкова", username="elena_real", phone="79995554433")
+    lead_user = FakeTelethonUser(lead_id, "Сергей", "Клиент", username="sergey_lead")
+    in_msg = FakeTelethonMessage(201, lead_id, lead_id, "Здравствуйте, хочу узнать детали!", out=False, sender=lead_user)
+    fake_cl = FakeTelethonClient(me_user, {lead_id: lead_user}, {lead_id: [in_msg]})
+
+    def _fake_make_client(session_path: Any, proxy_raw: Any = None, *, api_id: Any = None, api_hash: Any = None):
+        captured_api_creds["api_id"] = api_id
+        captured_api_creds["api_hash"] = api_hash
+        return fake_cl
+
+    monkeypatch.setattr(maxweb_mod, "make_telethon_client", _fake_make_client)
+    monkeypatch.setattr(app_mod, "close_desktop_telegram_for_workdir", lambda *a, **kw: 0)
+    launched_exes: list[tuple[str, str]] = []
+    monkeypatch.setattr(app_mod, "launch_desktop_telegram", lambda ep, wd=None: (launched_exes.append((str(ep), str(wd))), 4242)[1])
+
+    async def _scenario() -> None:
+        async with aiohttp.ClientSession() as http:
+            relay = Relay(None, owner_id, include_groups=True, big=None)
+            mini = MiniApp(relay, "", owner_id)
+            archive = Archive(isolated_env / "archive")
+            mini.archive = archive
+            relay.mini = mini
+            relay.archive = archive
+            dolphin = Dolphin("", http)
+            app = App(http, dolphin, relay, mini)
+
+            await app.launch_all()
+            assert pid1 in relay.tabs
+            assert captured_api_creds["api_id"] == TDESKTOP_API_ID
+            assert captured_api_creds["api_hash"] == TDESKTOP_API_HASH
+
+            # Incoming message when Relay.bot is None must cleanly no-op without raising
+            await relay.on_max_message(relay.tabs[pid1], pid1, in_msg)
+
+            owner_wt = make_web_token(owner_id)
+            anya_wt = make_web_token(emp_anya)
+            boris_wt = make_web_token(emp_boris)
+
+            async with TestClient(TestServer(mini.app)) as client:
+                # 1. Owner logs in without any TG Bot
+                r_own = await client.post("/api/auth", json={"webToken": owner_wt, "password": "testpass"})
+                assert r_own.status == 200
+                own_d = await r_own.json()
+                assert own_d["admin"] is True
+
+                # 2. Employee Anya (assigned to folder "Отдел Аня") sees pid1 and its chats
+                r_anya = await client.post("/api/auth", json={"webToken": anya_wt, "password": "testpass"})
+                assert r_anya.status == 200
+                anya_d = await r_anya.json()
+                assert anya_d["admin"] is False
+                r_anya_accs = await client.get("/api/accounts", headers={"X-S": anya_d["token"]})
+                assert [a["p"] for a in (await r_anya_accs.json())["accounts"]] == [pid1]
+
+                # 3. Employee Boris (assigned to folder "Чужой отдел") sees 0 accounts
+                r_boris = await client.post("/api/auth", json={"webToken": boris_wt, "password": "testpass"})
+                assert r_boris.status == 200
+                boris_d = await r_boris.json()
+                r_boris_accs = await client.get("/api/accounts", headers={"X-S": boris_d["token"]})
+                assert (await r_boris_accs.json())["accounts"] == []
+
+            # 4. Smart Telegram.exe socket handover pauses live MTProto tab and spawns Telegram.exe
+            ho = await app.open_native_desktop_window(pid1)
+            assert ho["ok"] is True and ho["os_pid"] == 4242
+            assert pid1 not in relay.tabs
+            assert pid1 in app._manual_desktop_pids
+            assert "Telegram.exe" in app.state[pid1]
+            assert len(launched_exes) == 1
+
+            await app.shutdown()
+            archive.close()
+
+    asyncio.run(_scenario())

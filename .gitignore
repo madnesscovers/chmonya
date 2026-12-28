@@ -1,0 +1,24 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[codz]
+*$py.class
+.pytest_cache/
+
+# PyInstaller build & release outputs
+build/
+dist/
+
+# Local sessions, databases, secrets & logs (never commit!)
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+*.db
+*.db-wal
+*.db-shm
+.env
+config.json
+github_token.txt
+tg_accounts_meta.json
+*.log
+tdata/
