@@ -533,7 +533,24 @@ class TgDesktopGUI:
                 if messagebox.askyesno("Доступно обновление", f"Найдена новая версия v{rel['version']} (сейчас v{cur_ver}).\nСкачать и перезапустить TG-Desktop?"):
                     from maxtg.app import _relaunch_args
                     updater.clear_recently_tried()
-                    self.auth_worker.submit(updater.download_and_apply(rel, _relaunch_args()))
+
+                    def _on_prog(cur: int, tot: int) -> None:
+                        pct = int(cur * 100 / tot) if tot > 0 else 0
+                        mb = cur // 1024 // 1024
+                        self.root.after(0, lambda: self.lbl_status.configure(text=f"⬇️ Скачивание обновления v{rel['version']}: {mb} МБ ({pct}%)…", fg="#fbbf24"))
+
+                    def _on_stat(txt: str) -> None:
+                        logger.info("[Обновление] %s", txt)
+                        self.root.after(0, lambda: self.lbl_status.configure(text=txt, fg="#fbbf24"))
+
+                    async def _do_upd() -> None:
+                        try:
+                            await updater.download_and_apply(rel, _relaunch_args(), on_progress=_on_prog, on_status=_on_stat)
+                        except Exception as exc:
+                            err_s = str(exc)
+                            self.root.after(0, lambda: messagebox.showerror("Ошибка обновления", err_s))
+
+                    self.auth_worker.submit(_do_upd())
 
             self.root.after(0, _confirm)
 

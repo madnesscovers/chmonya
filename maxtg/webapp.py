@@ -969,8 +969,15 @@ class MiniApp:
             _clean_last(hit_all[2])
 
     def _is_foreign_push_chat(self, pid: int, tab: Any, cid: int, sender: Any, me_id: int | None) -> bool:
-        """Return True if `cid < 0` is a foreign channel or group not owned by `me_id` (hidden everywhere in WebApp)."""
+        """Return True if `cid` is a hidden chat (any bot, broadcast channel, or read-only/unwritable group)."""
         if cid >= 0:
+            if cid > 0 and tab is not None:
+                c_pos = (getattr(tab, "_chats", None) or {}).get(cid)
+                if c_pos is not None and getattr(c_pos, "type", None) == "BOT":
+                    return True
+                u_pos = (getattr(tab, "_users", None) or {}).get(cid)
+                if u_pos is not None and getattr(u_pos, "is_bot", False):
+                    return True
             return False
         eff_me = me_id if (me_id is not None and int(me_id or 0) > 0) else (getattr(tab, "me_id", None) if tab is not None else None)
         own_set = getattr(tab, "_own_neg_cids", None) if tab is not None else None
@@ -1083,12 +1090,103 @@ class MiniApp:
                     pass
         return True
 
+    def _apply_reaction_in_caches(
+        self,
+        pid: int,
+        chat_id: int,
+        msg_id: int | str,
+        reaction_info: dict | None,
+        *,
+        persist_archive: bool = True,
+    ) -> None:
+        """Patch `reactionInfo` across all in-memory message & dialog caches and `archive.db` so a reacted-to dialog
+        immediately leaves «Ждут» and never resurrects on background/warm/archive refreshes."""
+        p_i, c_i = int(pid), int(chat_id)
+        want_id = str(msg_id)
+        norm_r = reaction_info if (isinstance(reaction_info, dict) and reaction_info.get("counters")) else None
+
+        def _patch_msg_dict(m_d: dict) -> bool:
+            if not isinstance(m_d, dict) or str(m_d.get("id")) != want_id:
+                return False
+            if norm_r is not None:
+                m_d["reactionInfo"] = norm_r
+            else:
+                m_d.pop("reactionInfo", None)
+            return True
+
+        buf = self._recent.get((p_i, c_i))
+        if isinstance(buf, list):
+            for m_it in buf:
+                _patch_msg_dict(m_it)
+
+        lhc = getattr(self, "_live_hist_cache", None)
+        if isinstance(lhc, dict):
+            hit_h = lhc.get((p_i, c_i))
+            if isinstance(hit_h, tuple) and len(hit_h) == 2 and isinstance(hit_h[1], list):
+                for m_it in hit_h[1]:
+                    _patch_msg_dict(m_it)
+
+        clm = getattr(self, "_chat_last_msgs", None)
+        if isinstance(clm, dict):
+            lm_cur = clm.get((p_i, c_i))
+            if isinstance(lm_cur, dict):
+                _patch_msg_dict(lm_cur)
+
+        tab = self.relay.tabs.get(p_i) if self.relay else None
+        if tab is not None:
+            rc_map = getattr(tab, "_raw_chats", None)
+            if isinstance(rc_map, dict) and isinstance(rc_map.get(c_i), dict):
+                lm_rc = rc_map[c_i].get("lastMessage")
+                if isinstance(lm_rc, dict):
+                    _patch_msg_dict(lm_rc)
+
+        for store in (self._unread, self._allchats):
+            hit = store.get(p_i)
+            if isinstance(hit, tuple) and len(hit) >= 3 and isinstance(hit[2], list):
+                for c_row in hit[2]:
+                    if isinstance(c_row, dict) and c_row.get("id") == c_i and isinstance(c_row.get("lastMessage"), dict):
+                        _patch_msg_dict(c_row["lastMessage"])
+
+        hit1 = self._chats1.get(p_i)
+        if isinstance(hit1, tuple) and len(hit1) >= 3 and isinstance(hit1[2], tuple) and len(hit1[2]) == 2 and isinstance(hit1[2][0], list):
+            for c_row in hit1[2][0]:
+                if isinstance(c_row, dict) and c_row.get("id") == c_i and isinstance(c_row.get("lastMessage"), dict):
+                    _patch_msg_dict(c_row["lastMessage"])
+
+        for attr_d in ("_acct_rows_cache", "_arch_warm_cache"):
+            mp = getattr(self, attr_d, None)
+            if isinstance(mp, dict):
+                mp.pop(p_i, None)
+        for attr_c in ("_unread_resp_cache", "_list_resp_cache", "_client_hist_resp_cache"):
+            mp_c = getattr(self, attr_c, None)
+            if isinstance(mp_c, dict):
+                mp_c.clear()
+
+        if persist_archive and self.archive is not None and hasattr(self.archive, "set_reaction"):
+            try:
+                self._track_task(asyncio.to_thread(self.archive.set_reaction, p_i, c_i, want_id, norm_r))
+            except RuntimeError:
+                with contextlib.suppress(Exception):
+                    self.archive.set_reaction(p_i, c_i, want_id, norm_r)
+
     def cache_incoming(self, pid: int, me_id: int | None, op: int, payload: dict,
                        *, skip_archive_bg: bool = False) -> None:
         """Keep the last few raw pushed messages per chat, so /api/wait can hand a just-arrived message to the open
         chat at once — no extra /api/history round-trip (that round-trip is why the app looked slower than the bot).
-        Handles live messages (opcode 128), edits (opcodes 134, 67), and deletions (opcodes 142, 66), and persists
-        them immediately to the archive."""
+        Handles live messages (opcode 128), edits (opcodes 134, 67), deletions (opcodes 142, 66), and reactions (155)."""
+        if op == 155 and isinstance(payload, dict):
+            c_id_r = _int(payload.get("chatId"))
+            m_id_r = _int(payload.get("messageId"))
+            if c_id_r is not None and m_id_r is not None:
+                self._apply_reaction_in_caches(
+                    int(pid),
+                    int(c_id_r),
+                    int(m_id_r),
+                    payload.get("reactionInfo"),
+                    persist_archive=not skip_archive_bg,
+                )
+                self.notify(int(pid), int(c_id_r))
+            return
         if op in (142, 66) and isinstance(payload, dict):
             c_id = payload.get("chatId")
             if c_id is not None and int(c_id) < 0:
@@ -1823,13 +1921,25 @@ class MiniApp:
             is_mine = me_id is not None and lm.get("sender") == me_id
             if cid in by_id:
                 cur_c = by_id[cid]
-                cur_t = int((cur_c.get("lastMessage") or {}).get("time") or cur_c.get("lastEventTime") or 0)
+                cur_lm = cur_c.get("lastMessage") if isinstance(cur_c.get("lastMessage"), dict) else None
+                cur_t = int((cur_lm or {}).get("time") or cur_c.get("lastEventTime") or 0)
                 if lm_t > cur_t:
+                    if cur_lm and str(cur_lm.get("id")) == str(lm.get("id")) and cur_lm.get("reactionInfo") and "reactionInfo" not in lm:
+                        lm = {**lm, "reactionInfo": cur_lm["reactionInfo"]}
                     upd = {**cur_c, "lastMessage": lm, "lastEventTime": lm_t}
                     if is_mine or self._is_clamped_by_read_watermark(pid, cid, upd):
                         upd["newMessages"] = 0
                     else:
                         upd["newMessages"] = max(int(cur_c.get("newMessages") or 0), 1)
+                    out = [upd if (isinstance(x, dict) and x.get("id") == cid) else x for x in out]
+                    changed = True
+                elif cur_lm and str(cur_lm.get("id")) == str(lm.get("id")) and lm.get("reactionInfo") != cur_lm.get("reactionInfo") and "reactionInfo" in lm:
+                    patched_lm = dict(cur_lm)
+                    if lm.get("reactionInfo"):
+                        patched_lm["reactionInfo"] = lm["reactionInfo"]
+                    else:
+                        patched_lm.pop("reactionInfo", None)
+                    upd = {**cur_c, "lastMessage": patched_lm}
                     out = [upd if (isinstance(x, dict) and x.get("id") == cid) else x for x in out]
                     changed = True
             elif allow_synth:
@@ -1921,6 +2031,9 @@ class MiniApp:
                 snd_l = _int(lm_c.get("sender"))
                 if snd_l and snd_l > 0 and snd_l != me_id:
                     peers.add(int(snd_l))
+        if not peers and chat_id and int(chat_id) > 0 and int(chat_id) != me_id:
+            # In Telegram personal dialogs, chat_id == peer user_id
+            peers.add(int(chat_id))
         return peers
 
     def notify(self, profile_id: int, chat_id: int | None) -> None:
@@ -2692,7 +2805,7 @@ class MiniApp:
         if not rel or not updater.is_newer(rel["version"]):
             return web.json_response({"ok": False, "error": "У вас уже последняя версия"})
         # same relaunch choice as the bot: GUI when packaged/GUI-managed, else the headless bot
-        relaunch = ["--autostart"] if (updater.is_frozen() or os.environ.get("MAX2TG_VIA_GUI") == "1") else ["run"]
+        relaunch = ["--autostart"] if (updater.is_frozen() or os.environ.get("TG2TG_VIA_GUI") == "1" or os.environ.get("MAX2TG_VIA_GUI") == "1") else ["run"]
         updater.clear_recently_tried()
         # kick it off and answer right away — download_and_apply spawns a detached .bat that kills+swaps+relaunches
         self._track_task(updater.download_and_apply(rel, relaunch))
@@ -7605,73 +7718,11 @@ class MiniApp:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     def _own_channel_ids(self, pid: int, tab: MaxTab) -> list[int]:
-        """Find all channels created by this account (owner == tab.me_id) across live cache and archive."""
-        known_ids: set[int] = set()
-        if hasattr(tab, "_chats") and isinstance(tab._chats, dict):
-            for cid, c in tab._chats.items():
-                ctype = getattr(getattr(c, "type", None), "value", getattr(c, "type", None)) or ""
-                cowner = getattr(c, "owner", None)
-                if ctype == "CHANNEL" and cowner is not None and cowner == tab.me_id:
-                    try:
-                        known_ids.add(int(cid))
-                    except Exception:
-                        pass
-        if self.archive is not None and tab.me_id is not None:
-            try:
-                rows = self.archive._r().execute(
-                    "SELECT chat_id FROM chats WHERE pid=? AND type='CHANNEL' AND owner IS NOT NULL AND owner=?",
-                    (pid, tab.me_id),
-                ).fetchall()
-                for r in rows:
-                    try:
-                        known_ids.add(int(r[0]))
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        hit = self._allchats.get(pid)
-        if hit and isinstance(hit, tuple) and len(hit) >= 3 and hit[2]:
-            for c in hit[2]:
-                if isinstance(c, dict) and c.get("type") == "CHANNEL" and c.get("owner") is not None and c.get("owner") == tab.me_id:
-                    try:
-                        known_ids.add(int(c["id"]))
-                    except Exception:
-                        pass
-        for cid in known_ids:
-            if not self.chatpins.is_pinned(pid, cid):
-                try:
-                    self.chatpins.toggle(pid, cid, True)
-                except Exception:
-                    pass
-        return list(known_ids)
+        """Broadcast channels are hidden in TG-Desktop, so no channel IDs are pulled or auto-pinned."""
+        return []
 
     async def _scan_old_own_channels(self, pid: int, tab: MaxTab) -> None:
-        """One-time deep scan per account session to discover channels created before the account was added."""
-        scanned = getattr(self, "_own_channels_scanned", None)
-        if scanned is None:
-            self._own_channels_scanned = scanned = set()
-        if pid in scanned:
-            return
-        scanned.add(pid)
-        try:
-            await asyncio.sleep(2.0)
-            extra, _ = await self._chat_page(
-                tab, None,
-                lambda c: c.get("type") == "CHANNEL" and c.get("owner") is not None and c.get("owner") == tab.me_id,
-                want=50, pages=12,
-            )
-            changed = False
-            for c in extra:
-                cid = int(c["id"])
-                if not self.chatpins.is_pinned(pid, cid):
-                    self.chatpins.toggle(pid, cid, True)
-                    changed = True
-            if changed:
-                self._chats1.pop(pid, None)
-                self._allchats.pop(pid, None)
-                self.notify(pid, 0)
-        except Exception:
-            pass
+        return None
 
     async def _chats_first(self, pid: int, tab: MaxTab) -> tuple:
         """First page of an account's chat list + the drafts/pinned/unread/own-channel chats pulled in, cached for SWR so
@@ -11202,11 +11253,13 @@ class MiniApp:
                                         lm = c.get("lastMessage")
                                         lm_id = lm.get("id") if isinstance(lm, dict) else None
                                         lm_st = lm.get("status") if isinstance(lm, dict) else None
+                                        lm_yr = (lm.get("reactionInfo") or {}).get("yourReaction") if isinstance(lm, dict) else None
                                         out_d.append((
                                             c.get("id"),
                                             _last_time(c),
                                             lm_id,
                                             lm_st,
+                                            lm_yr,
                                             int(c.get("newMessages") or 0),
                                             c.get("title"),
                                         ))
@@ -12893,10 +12946,17 @@ class MiniApp:
             media_label = format_kind_label(m.get("kind"), raw_list)
             note_txt = f"[вложение] {media_label}" if media_label else "[вложение]"
             text = f"{text}\n{note_txt}".strip() if text else note_txt
+        raw_arch_r = m.get("reactions")
+        parsed_arch_r = None
+        if raw_arch_r:
+            try:
+                parsed_arch_r = _reactions(json.loads(raw_arch_r) if isinstance(raw_arch_r, str) else raw_arch_r)
+            except Exception:
+                parsed_arch_r = None
         out: dict[str, Any] = {"id": str(m.get("msg_id")), "time": m.get("time") or 0, "mine": mine,
                                "sender": "" if mine else name, "text": text,
                                "edited": bool(m.get("edited")), "deleted": bool(m.get("deleted")),
-                               "reactions": None, "elements": [], "attaches": attaches,  # reactions: same shape as _message (None = none)
+                               "reactions": parsed_arch_r, "elements": [], "attaches": attaches,  # reactions: same shape as _message (None = none)
                                "account": m.get("account") or "", "p": m.get("pid"), "chat_id": m.get("chat_id"),
                                "archived": True}
         link = m.get("link") or {}
@@ -15217,37 +15277,48 @@ class MiniApp:
         return web.json_response({"ok": True})
 
     async def delete(self, request: web.Request) -> web.Response:
-        """Delete messages for everyone ({all: true}) or just for this account."""
+        """Delete messages for everyone ({all: true}) or just for this account — supports both own and incoming messages."""
         self._check(request)
         body = await request.json()
         for_all = bool(body.get("all"))
         items = body.get("items")
         ids = body.get("ids")
+        single_m = _int(body.get("m"))
 
-        known_msgs: list[dict] = []
-        if items is not None or ids is not None:
-            pid, tab = self._tab(request, body.get("p"))
-            chat_id = _int(body.get("c"))
-            if chat_id is None:
-                raise web.HTTPBadRequest(text="chat?")
-            if items is not None and len(items) > 0:
-                msg_ids = [_int(x.get("m") if isinstance(x, dict) else x) for x in items]
-            elif ids is not None:
-                msg_ids = [_int(x) for x in ids]
-            else:
-                msg_ids = []
-            msg_ids = list(dict.fromkeys(int(i) for i in msg_ids if i is not None))
-            if not msg_ids:
-                raise web.HTTPBadRequest(text="messages?")
-            id_set = {str(i) for i in msg_ids}
-            known_msgs = [
-                rm for rm in (self._recent.get((pid, chat_id)) or [])
-                if isinstance(rm, dict) and str(rm.get("id")) in id_set
-            ]
+        pid, tab = self._tab(request, body.get("p"))
+        chat_id = _int(body.get("c"))
+        if chat_id is None:
+            raise web.HTTPBadRequest(text="chat?")
+
+        if items is not None and len(items) > 0:
+            msg_ids = [_int(x.get("m") if isinstance(x, dict) else x) for x in items]
+        elif ids is not None:
+            msg_ids = [_int(x) for x in ids]
+        elif single_m is not None:
+            msg_ids = [single_m]
         else:
-            pid, tab, chat_id, msg = await self._own_message(request, body)
-            msg_ids = [int(msg["id"])]
-            known_msgs = [msg]
+            msg_ids = []
+        msg_ids = list(dict.fromkeys(int(i) for i in msg_ids if i is not None))
+        if not msg_ids:
+            raise web.HTTPBadRequest(text="messages?")
+
+        id_set = {str(i) for i in msg_ids}
+        known_by_id: dict[str, dict] = {}
+        for rm in (self._recent.get((pid, chat_id)) or []):
+            if isinstance(rm, dict) and str(rm.get("id")) in id_set:
+                known_by_id[str(rm.get("id"))] = rm
+        lhc_hit = (getattr(self, "_live_hist_cache", None) or {}).get((pid, chat_id))
+        if isinstance(lhc_hit, tuple) and len(lhc_hit) == 2 and isinstance(lhc_hit[1], list):
+            for rm in lhc_hit[1]:
+                if isinstance(rm, dict) and str(rm.get("id")) in id_set and str(rm.get("id")) not in known_by_id:
+                    known_by_id[str(rm.get("id"))] = rm
+        msg_cache = getattr(tab, "_msg_obj_cache", None)
+        if isinstance(msg_cache, dict) and hasattr(tab, "_serialize_tg_message"):
+            for mid_k in msg_ids:
+                if str(mid_k) not in known_by_id and (chat_id, mid_k) in msg_cache:
+                    with contextlib.suppress(Exception):
+                        known_by_id[str(mid_k)] = tab._serialize_tg_message(chat_id, msg_cache[(chat_id, mid_k)])
+        known_msgs = list(known_by_id.values())
 
         try:
             await tab.delete_messages(chat_id, msg_ids, for_all)
@@ -15259,6 +15330,10 @@ class MiniApp:
         if known_msgs:
             self._record_deleted_snapshots(pid, chat_id, known_msgs)
         self._on_messages_deleted(pid, chat_id, msg_ids)
+        for attr_c in ("_unread_resp_cache", "_list_resp_cache", "_client_hist_resp_cache"):
+            mp_c = getattr(self, attr_c, None)
+            if isinstance(mp_c, dict):
+                mp_c.clear()
         if self.archive is not None:  # persist content & mark deleted in the archive NOW so chat view shows 🗑 удалено
             def _persist_deleted() -> None:
                 arch = self.archive
@@ -15275,7 +15350,7 @@ class MiniApp:
 
             try:
                 await asyncio.to_thread(_persist_deleted)
-            except Exception:  # noqa: BLE001 — best-effort; MAX's own delete broadcast marks it anyway
+            except Exception:  # noqa: BLE001
                 logger.debug("[%s] не удалось пометить сообщения удалёнными в архиве", tab.name, exc_info=True)
         self.notify(pid, chat_id)
         self.notify(pid, 0)
@@ -16452,26 +16527,34 @@ class MiniApp:
                     getattr(tab, "name", pid), chat_id, msg_id, emoji or "(снятие)")
         t_react = asyncio.ensure_future(tab.react(chat_id, msg_id, emoji))
         try:
-            info = await asyncio.wait_for(asyncio.shield(t_react), timeout=0.65)
+            info = await asyncio.wait_for(asyncio.shield(t_react), timeout=4.5)
         except asyncio.TimeoutError:
-            def _on_react_done(done_t: asyncio.Task, p_i: int = pid, c_i: int = chat_id) -> None:
+            def _on_react_done(done_t: asyncio.Task, p_i: int = pid, c_i: int = chat_id, m_i: int = msg_id) -> None:
                 if done_t.cancelled():
                     return
                 exc_bg = done_t.exception()
                 if exc_bg is not None:
                     logger.warning("[%s] [REACT] Ошибка фоновой реакции в чате %s на сообщение %s (emoji=%s): %s",
-                                   getattr(tab, "name", p_i), c_i, msg_id, emoji, exc_bg)
+                                   getattr(tab, "name", p_i), c_i, m_i, emoji, exc_bg)
                     return
+                res_bg = done_t.result()
+                r_unwrapped = res_bg.get("reactionInfo") if (isinstance(res_bg, dict) and "reactionInfo" in res_bg) else res_bg
+                self._apply_reaction_in_caches(p_i, c_i, m_i, r_unwrapped)
                 self.notify(p_i, c_i)
 
             t_react.add_done_callback(_on_react_done)
-            return web.json_response({"ok": True, "queued": True})
+            synth = {"counters": [{"reaction": emoji, "count": 1}], "yourReaction": emoji} if emoji else None
+            self._apply_reaction_in_caches(pid, chat_id, msg_id, synth)
+            self.notify(pid, chat_id)
+            return web.json_response({"ok": True, "queued": True, "reactions": _reactions(synth)})
         except Exception as exc:  # noqa: BLE001
             logger.warning("[%s] [REACT] Ошибка реакции в чате %s на сообщение %s (emoji=%s): %s",
                            getattr(tab, "name", pid), chat_id, msg_id, emoji, exc)
-            return web.json_response({"ok": False, "error": f"Ошибка MAX: {exc}"}, status=400)
+            return web.json_response({"ok": False, "error": f"Ошибка Telegram: {exc}"}, status=400)
+        r_unwrapped = info.get("reactionInfo") if (isinstance(info, dict) and "reactionInfo" in info) else info
+        self._apply_reaction_in_caches(pid, chat_id, msg_id, r_unwrapped)
         self.notify(pid, chat_id)
-        return web.json_response({"ok": True, "reactions": _reactions(info)})
+        return web.json_response({"ok": True, "reactions": _reactions(r_unwrapped)})
 
     # ------------------------------------------------------------------ chat media
     async def media_list(self, request: web.Request) -> web.Response:
@@ -18846,7 +18929,9 @@ def _default_name(kind: str, m: Any) -> str:
 
 
 def _reactions(info: Any) -> dict | None:
-    """{"list": [[emoji, count], ...], "mine": emoji | None} from MAX's reactionInfo."""
+    """{"list": [[emoji, count], ...], "mine": emoji | None} from reactionInfo."""
+    if isinstance(info, dict) and isinstance(info.get("reactionInfo"), dict):
+        info = info["reactionInfo"]
     if not isinstance(info, dict) or not info.get("counters"):
         return None
     items = [[c.get("reaction"), c.get("count") or 0] for c in info["counters"] if c.get("reaction")]

@@ -52,14 +52,23 @@ class NoMaxTab(MaxError):
 
 
 def shown_in_app(chat_type: Any, owner: Any, me_id: Any, *, chat_id: Any = None) -> bool:
-    """Private dialogs and groups are shown; broadcast channels only if owned/admin."""
-    ct = str(getattr(chat_type, "value", chat_type) or "").upper()
-    if ct in ("DIALOG", "PRIVATE", ""):
-        return True
-    if ct in ("CHAT", "GROUP", "SUPERGROUP"):
-        return True
-    if ct == "CHANNEL":
-        return bool(owner and me_id and int(owner) == int(me_id))
+    """Only human personal dialogs and groups where this account can write (`owner == me_id`) are shown.
+    All bots (`BOT`) and all broadcast channels (`CHANNEL`) are hidden."""
+    ct = str(getattr(chat_type, "value", chat_type) or "").strip().upper()
+    if ct in ("BOT", "CHANNEL"):
+        return False
+    is_group = ct in ("CHAT", "GROUP", "SUPERGROUP")
+    if not is_group and chat_id is not None and ct not in ("DIALOG", "PRIVATE"):
+        try:
+            is_group = int(chat_id) < 0
+        except (TypeError, ValueError):
+            is_group = False
+    if is_group:
+        try:
+            owner_i, me_i = int(owner or 0), int(me_id or 0)
+        except (TypeError, ValueError):
+            return False
+        return owner_i > 0 and me_i > 0 and owner_i == me_i
     return True
 
 
@@ -103,7 +112,85 @@ class UserObj:
     description: str = ""
     base_url: str | None = None
     base_raw_url: str | None = None
+    is_bot: bool = False
     names: list[dict[str, str]] = field(default_factory=list)
+
+
+def _is_bot_entity(u: Any) -> bool:
+    if bool(getattr(u, "bot", False)) or bool(getattr(u, "is_bot", False)):
+        return True
+    un = str(getattr(u, "username", "") or "").strip().lstrip("@").lower()
+    return bool(un and un.endswith("bot"))
+
+
+def _is_ban_active(rights: Any, *, is_default: bool = False) -> bool:
+    if rights is None:
+        return False
+    blocked = bool(
+        getattr(rights, "view_messages", False)
+        or getattr(rights, "send_messages", False)
+        or getattr(rights, "send_plain", False)
+    )
+    if not blocked:
+        return False
+    if not is_default:
+        until_dt = getattr(rights, "until_date", None)
+        if until_dt is not None and hasattr(until_dt, "timestamp"):
+            try:
+                ts = float(until_dt.timestamp())
+                # 0 / <=86400 or >=2147483000 means permanent in Telegram MTProto; finite past timestamp means expired
+                if 86_400.0 < ts < 2_147_483_000.0 and ts <= time.time():
+                    return False
+            except Exception:
+                pass
+    return True
+
+
+def _can_write_in_group(ent: Any) -> bool:
+    """True if `ent` is a Telegram group/supergroup where this account is allowed to send messages."""
+    if ent is None or isinstance(ent, (types.ChatEmpty, types.ChatForbidden, types.ChannelForbidden)):
+        return False
+    if isinstance(ent, types.Channel) and getattr(ent, "broadcast", False):
+        return False
+    if getattr(ent, "left", False) or getattr(ent, "deactivated", False):
+        return False
+    if getattr(ent, "migrated_to", None) is not None:
+        return False
+    is_creator = bool(getattr(ent, "creator", False))
+    admin_rights = getattr(ent, "admin_rights", None)
+    if is_creator or admin_rights is not None:
+        return True
+    if getattr(ent, "gigagroup", False):
+        return False
+    if _is_ban_active(getattr(ent, "banned_rights", None), is_default=False):
+        return False
+    if _is_ban_active(getattr(ent, "default_banned_rights", None), is_default=True):
+        return False
+    return True
+
+
+def _extract_reaction_info(reacts: Any) -> dict[str, Any] | None:
+    if not reacts or not getattr(reacts, "results", None):
+        return None
+    counters: list[dict[str, Any]] = []
+    your_r: str | None = None
+    for rc in reacts.results:
+        r_obj = getattr(rc, "reaction", None)
+        em = getattr(r_obj, "emoticon", None)
+        if not em and getattr(r_obj, "document_id", None):
+            em = "⭐"
+        if em:
+            cnt = int(getattr(rc, "count", 1) or 1)
+            counters.append({"reaction": em, "count": cnt})
+            if getattr(rc, "chosen_order", None) is not None:
+                your_r = em
+    if not counters:
+        return None
+    return {
+        "counters": counters,
+        "yourReaction": your_r,
+        "totalCount": sum(c["count"] for c in counters),
+    }
 
 
 def _entity_to_user_obj(u: Any) -> UserObj:
@@ -127,6 +214,7 @@ def _entity_to_user_obj(u: Any) -> UserObj:
         description=f"@{un}" if un else "",
         base_url=ava,
         base_raw_url=ava,
+        is_bot=_is_bot_entity(u),
         names=[{"name": full, "firstName": fn, "lastName": ln, "type": "TG"}],
     )
 
@@ -480,6 +568,16 @@ class MaxTab:
             return
         self._handlers_installed = True
 
+        def _is_hidden_cached_chat(cid_chk: int) -> bool:
+            c_obj = self._chats.get(cid_chk)
+            if c_obj is not None:
+                return not shown_in_app(c_obj.type, c_obj.owner, self.me_id, chat_id=cid_chk)
+            if cid_chk > 0:
+                u_obj = self._users.get(cid_chk)
+                if u_obj is not None and u_obj.is_bot:
+                    return True
+            return False
+
         async def _on_new(event: events.NewMessage.Event) -> None:
             try:
                 m = event.message
@@ -493,7 +591,11 @@ class MaxTab:
                     self._users[int(sender_ent.id)] = _entity_to_user_obj(sender_ent)
                 chat_ent = await event.get_chat()
                 if chat_ent is not None:
-                    self._cache_entity_chat(cid, chat_ent, last_msg=m)
+                    rc = self._cache_entity_chat(cid, chat_ent, last_msg=m)
+                    if not shown_in_app(rc.get("type"), rc.get("owner"), self.me_id, chat_id=cid):
+                        return
+                elif _is_hidden_cached_chat(cid):
+                    return
                 raw = self._serialize_tg_message(cid, m)
                 self._emit_frame(128, {"chatId": cid, "message": raw})
                 if not getattr(m, "out", False):
@@ -511,6 +613,13 @@ class MaxTab:
                 cid = int(event.chat_id or 0)
                 if not m or not cid:
                     return
+                chat_ent = await event.get_chat()
+                if chat_ent is not None:
+                    rc = self._cache_entity_chat(cid, chat_ent)
+                    if not shown_in_app(rc.get("type"), rc.get("owner"), self.me_id, chat_id=cid):
+                        return
+                elif _is_hidden_cached_chat(cid):
+                    return
                 raw = self._serialize_tg_message(cid, m, status="EDITED")
                 self._emit_frame(128, {"chatId": cid, "message": raw})
             except Exception:
@@ -519,8 +628,12 @@ class MaxTab:
         async def _on_del(event: events.MessageDeleted.Event) -> None:
             try:
                 cid = int(event.chat_id or 0)
+                if cid and _is_hidden_cached_chat(cid):
+                    return
                 mids = [int(x) for x in (event.deleted_ids or []) if x]
                 if mids:
+                    for mid in mids:
+                        self._msg_obj_cache.pop((cid, mid), None)
                     self._emit_frame(142, {"chatId": cid, "messageIds": mids})
             except Exception:
                 logger.debug("MessageDeleted handler error", exc_info=True)
@@ -528,7 +641,7 @@ class MaxTab:
         async def _on_read(event: events.MessageRead.Event) -> None:
             try:
                 cid = int(event.chat_id or 0)
-                if not cid:
+                if not cid or _is_hidden_cached_chat(cid):
                     return
                 now_ms = int(time.time() * 1000)
                 if event.inbox:
@@ -542,7 +655,7 @@ class MaxTab:
         async def _on_user_upd(event: events.UserUpdate.Event) -> None:
             try:
                 uid = int(event.user_id or 0)
-                if uid <= 0:
+                if uid <= 0 or _is_hidden_cached_chat(uid):
                     return
                 if getattr(event, "typing", False) or getattr(event, "uploading", False) or getattr(event, "recording", False):
                     self._emit_frame(129, {"chatId": uid, "userId": uid})
@@ -554,20 +667,55 @@ class MaxTab:
             except Exception:
                 pass
 
+        async def _on_raw_reactions(update: Any) -> None:
+            try:
+                if not isinstance(update, types.UpdateMessageReactions):
+                    return
+                peer = getattr(update, "peer", None)
+                mid = int(getattr(update, "msg_id", 0) or 0)
+                if peer is None or mid <= 0:
+                    return
+                cid = int(utils.get_peer_id(peer))
+                if _is_hidden_cached_chat(cid):
+                    return
+                rinfo = _extract_reaction_info(getattr(update, "reactions", None))
+                cached_m = self._msg_obj_cache.get((cid, mid))
+                if cached_m is not None:
+                    with contextlib.suppress(Exception):
+                        cached_m.reactions = getattr(update, "reactions", None)
+                rc = self._raw_chats.get(cid)
+                if isinstance(rc, dict) and isinstance(rc.get("lastMessage"), dict):
+                    if int(rc["lastMessage"].get("id") or 0) == mid:
+                        if rinfo:
+                            rc["lastMessage"]["reactionInfo"] = rinfo
+                        else:
+                            rc["lastMessage"].pop("reactionInfo", None)
+                self._emit_frame(155, {"chatId": cid, "messageId": mid, "reactionInfo": rinfo})
+            except Exception:
+                logger.debug("UpdateMessageReactions handler error", exc_info=True)
+
         self.client.add_event_handler(_on_new, events.NewMessage)
         self.client.add_event_handler(_on_edit, events.MessageEdited)
         self.client.add_event_handler(_on_del, events.MessageDeleted)
         self.client.add_event_handler(_on_read, events.MessageRead)
         self.client.add_event_handler(_on_user_upd, events.UserUpdate)
+        with contextlib.suppress(Exception):
+            self.client.add_event_handler(_on_raw_reactions, events.Raw(types=[types.UpdateMessageReactions]))
 
     def _cache_entity_chat(self, cid: int, ent: Any, *, last_msg: Any = None, dialog_obj: Any = None) -> dict[str, Any]:
         me = int(self.me_id or 0)
+        can_write = True
         if isinstance(ent, types.User) or hasattr(ent, "first_name"):
             uobj = _entity_to_user_obj(ent)
             self._users[uobj.id] = uobj
-            ctype = "DIALOG"
+            if uobj.is_bot:
+                ctype = "BOT"
+                owner = 0
+                can_write = False
+            else:
+                ctype = "DIALOG"
+                owner = me
             title = uobj.name
-            owner = me
             ava = uobj.base_url
             st = getattr(ent, "status", None)
             if isinstance(st, types.UserStatusOnline):
@@ -577,18 +725,32 @@ class MaxTab:
         elif isinstance(ent, types.Channel) and getattr(ent, "broadcast", False):
             ctype = "CHANNEL"
             title = str(getattr(ent, "title", "") or f"Канал {cid}")
-            is_adm = bool(getattr(ent, "creator", False) or getattr(ent, "admin_rights", None))
-            owner = me if is_adm else 0
+            owner = 0
+            can_write = False
             ava = f"tgavatar://{cid}" if getattr(ent, "photo", None) and not isinstance(ent.photo, types.ChatPhotoEmpty) else None
         else:
             ctype = "CHAT"
             title = str(getattr(ent, "title", "") or f"Группа {cid}")
-            is_adm = bool(getattr(ent, "creator", False) or getattr(ent, "admin_rights", None))
-            owner = me if is_adm else 0
+            can_write = _can_write_in_group(ent)
+            owner = me if can_write else 0
             ava = f"tgavatar://{cid}" if getattr(ent, "photo", None) and not isinstance(ent.photo, types.ChatPhotoEmpty) else None
 
-        unread = int(getattr(dialog_obj, "unread_count", 0) or 0) if dialog_obj is not None else int((self._raw_chats.get(cid) or {}).get("newMessages") or 0)
-        last_raw = self._serialize_tg_message(cid, last_msg) if last_msg is not None else (self._raw_chats.get(cid) or {}).get("lastMessage")
+        prev_raw = self._raw_chats.get(int(cid)) or {}
+        prev_last = prev_raw.get("lastMessage") if isinstance(prev_raw, dict) else None
+        unread = int(getattr(dialog_obj, "unread_count", 0) or 0) if dialog_obj is not None else int(prev_raw.get("newMessages") or 0)
+        if last_msg is not None:
+            last_raw = self._serialize_tg_message(cid, last_msg)
+            if (
+                isinstance(prev_last, dict)
+                and prev_last.get("reactionInfo")
+                and not last_raw.get("reactionInfo")
+                and str(prev_last.get("id")) == str(last_raw.get("id"))
+                and getattr(last_msg, "reactions", None) is None
+            ):
+                # Preserve freshly set in-memory reaction if a partial message object arrived without reactions field
+                last_raw["reactionInfo"] = prev_last["reactionInfo"]
+        else:
+            last_raw = prev_last
         last_t = int((last_raw or {}).get("time") or 0)
 
         read_out_max = int(getattr(getattr(dialog_obj, "dialog", None), "read_outbox_max_id", 0) or 0)
@@ -610,6 +772,7 @@ class MaxTab:
             "status": "ACTIVE",
             "title": title,
             "owner": owner,
+            "canWrite": can_write,
             "peer": int(cid) if ctype == "DIALOG" else None,
             "participants": parts,
             "newMessages": unread,
@@ -625,8 +788,10 @@ class MaxTab:
             type=ctype,
             title=title,
             owner=owner,
+            can_write=can_write,
             participants=parts,
             base_icon_url=ava,
+            base_raw_icon_url=ava,
         )
         return raw_chat
 
@@ -761,19 +926,7 @@ class MaxTab:
         if eff_status is None and getattr(m, "edit_date", None):
             eff_status = "EDITED"
 
-        reaction_info = None
-        reacts = getattr(m, "reactions", None)
-        if reacts and getattr(reacts, "results", None):
-            counters = []
-            your_r = None
-            for rc in reacts.results:
-                em = getattr(getattr(rc, "reaction", None), "emoticon", None)
-                if em:
-                    counters.append({"reaction": em, "count": int(getattr(rc, "count", 1) or 1)})
-                    if getattr(rc, "chosen_order", None) is not None:
-                        your_r = em
-            if counters:
-                reaction_info = {"counters": counters, "yourReaction": your_r, "totalCount": sum(c["count"] for c in counters)}
+        reaction_info = _extract_reaction_info(getattr(m, "reactions", None))
 
         out = {
             "id": mid,
@@ -1050,6 +1203,44 @@ class MaxTab:
         self._emit_frame(128, {"chatId": cid_target, "message": raw})
         return {"message": raw, "chatId": cid_target}
 
+    async def _ensure_entity_cached(self, chat_id: int) -> Any:
+        """Ensure Telethon's session entity cache knows `chat_id` (especially right after `tdata` conversion)."""
+        cid = int(chat_id)
+        if hasattr(self.client, "get_input_entity"):
+            try:
+                return await self.client.get_input_entity(cid)
+            except Exception:
+                pass
+        if not getattr(self, "_dialogs_entity_warmed", False):
+            self._dialogs_entity_warmed = True
+            with contextlib.suppress(Exception):
+                await self.chat_list()
+        if hasattr(self.client, "get_input_entity"):
+            with contextlib.suppress(Exception):
+                return await self.client.get_input_entity(cid)
+        return cid
+
+    async def get_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        """O(1) single-message lookup by ID (used by edit/forward/pin/delete without brittle offset_date scans)."""
+        cid, mid = int(chat_id), int(message_id)
+        cached = self._msg_obj_cache.get((cid, mid))
+        if cached is not None:
+            return self._serialize_tg_message(cid, cached)
+        fetched = None
+        try:
+            fetched = await self.client.get_messages(cid, ids=mid)
+        except ValueError:
+            peer = await self._ensure_entity_cached(cid)
+            try:
+                fetched = await self.client.get_messages(peer, ids=mid)
+            except ValueError:
+                if cid > 0:
+                    fetched = await self.client.get_messages(None, ids=mid)
+        m = fetched[0] if isinstance(fetched, list) and fetched else fetched
+        if m is None or isinstance(m, types.MessageEmpty):
+            return None
+        return self._serialize_tg_message(cid, m)
+
     async def edit_message(
         self,
         chat_id: int,
@@ -1059,38 +1250,111 @@ class MaxTab:
         elements: list[dict] | None = None,
     ) -> dict[str, Any]:
         ents = _elements_to_tg_entities(elements)
+        cid = int(chat_id)
         try:
-            edited = await self.client.edit_message(int(chat_id), int(message_id), text or "", formatting_entities=ents)
+            try:
+                edited = await self.client.edit_message(cid, int(message_id), text or "", formatting_entities=ents)
+            except ValueError:
+                peer = await self._ensure_entity_cached(cid)
+                edited = await self.client.edit_message(peer, int(message_id), text or "", formatting_entities=ents)
+            except TypeError:
+                edited = await self.client.edit_message(cid, int(message_id), text or "")
         except Exception as exc:
             raise MaxError("edit.failed", str(exc)) from exc
-        raw = self._serialize_tg_message(int(chat_id), edited, status="EDITED")
-        self._emit_frame(128, {"chatId": int(chat_id), "message": raw})
+        raw = self._serialize_tg_message(cid, edited, status="EDITED")
+        self._emit_frame(128, {"chatId": cid, "message": raw})
         return {"message": raw}
 
-    async def delete_messages(self, chat_id: int, message_ids: list[int], for_me: bool = False) -> dict[str, Any]:
+    async def delete_messages(self, chat_id: int, message_ids: list[int], for_all: bool = True) -> dict[str, Any]:
+        """Delete messages in Telegram. `for_all=True` revokes for everyone; `for_all=False` deletes only for self."""
+        cid = int(chat_id)
         mids = [int(x) for x in message_ids if x]
-        await self.client.delete_messages(int(chat_id), mids, revoke=not for_me)
-        self._emit_frame(142, {"chatId": int(chat_id), "messageIds": mids})
+        if not mids:
+            return {"ok": True}
+        revoke = bool(for_all)
+        try:
+            await self.client.delete_messages(cid, mids, revoke=revoke)
+        except ValueError:
+            # Fresh tdata-converted SQLiteSession may not have peer access_hash cached yet:
+            # private dialogs & basic groups (`cid > 0`) don't need entity in messages.DeleteMessagesRequest!
+            if cid > 0:
+                await self.client.delete_messages(None, mids, revoke=revoke)
+            else:
+                peer = await self._ensure_entity_cached(cid)
+                await self.client.delete_messages(peer, mids, revoke=revoke)
+        for mid in mids:
+            self._msg_obj_cache.pop((cid, mid), None)
+        rc = self._raw_chats.get(cid)
+        if isinstance(rc, dict) and isinstance(rc.get("lastMessage"), dict):
+            if int(rc["lastMessage"].get("id") or 0) in set(mids):
+                rc["lastMessage"] = None
+        self._emit_frame(142, {"chatId": cid, "messageIds": mids})
         return {"ok": True}
 
     async def mark_read(self, chat_id: int, message_id: int | None = None) -> dict[str, Any]:
+        cid = int(chat_id)
         kwargs = {"max_id": int(message_id)} if message_id else {}
-        await self.client.send_read_acknowlednowledge(int(chat_id), **kwargs)
-        self._marks[int(chat_id)] = int(time.time() * 1000)
-        if int(chat_id) in self._raw_chats:
-            self._raw_chats[int(chat_id)]["newMessages"] = 0
+        try:
+            await self.client.send_read_acknowlednowledge(cid, **kwargs)
+        except ValueError:
+            peer = await self._ensure_entity_cached(cid)
+            await self.client.send_read_acknowlednowledge(peer, **kwargs)
+        self._marks[cid] = int(time.time() * 1000)
+        if cid in self._raw_chats:
+            self._raw_chats[cid]["newMessages"] = 0
         return {"ok": True}
 
     async def react(self, chat_id: int, message_id: int, reaction: str | None) -> dict[str, Any]:
+        cid, mid = int(chat_id), int(message_id)
         r_list = [types.ReactionEmoji(emoticon=reaction)] if reaction else []
-        await self.client(
-            functions.messages.SendReactionRequest(
-                peer=int(chat_id),
-                msg_id=int(message_id),
-                reaction=r_list,
+        try:
+            res = await self.client(
+                functions.messages.SendReactionRequest(
+                    peer=cid,
+                    msg_id=mid,
+                    reaction=r_list,
+                )
             )
-        )
-        return {"reactionInfo": {"counters": [{"reaction": reaction, "count": 1}] if reaction else [], "yourReaction": reaction}}
+        except ValueError:
+            peer = await self._ensure_entity_cached(cid)
+            res = await self.client(
+                functions.messages.SendReactionRequest(
+                    peer=peer,
+                    msg_id=mid,
+                    reaction=r_list,
+                )
+            )
+
+        # Prefer authoritative reaction counters returned by Telegram in Updates, else synthesize cleanly
+        rinfo: dict[str, Any] | None = None
+        for upd in getattr(res, "updates", None) or []:
+            if isinstance(upd, types.UpdateMessageReactions) and int(getattr(upd, "msg_id", 0) or 0) == mid:
+                rinfo = _extract_reaction_info(getattr(upd, "reactions", None))
+                cached_m = self._msg_obj_cache.get((cid, mid))
+                if cached_m is not None:
+                    with contextlib.suppress(Exception):
+                        cached_m.reactions = getattr(upd, "reactions", None)
+                break
+        if rinfo is None:
+            if reaction:
+                rinfo = {
+                    "counters": [{"reaction": reaction, "count": 1}],
+                    "yourReaction": reaction,
+                    "totalCount": 1,
+                }
+            else:
+                rinfo = {"counters": [], "yourReaction": None, "totalCount": 0}
+
+        rc = self._raw_chats.get(cid)
+        if isinstance(rc, dict) and isinstance(rc.get("lastMessage"), dict):
+            if int(rc["lastMessage"].get("id") or 0) == mid:
+                if rinfo.get("counters"):
+                    rc["lastMessage"]["reactionInfo"] = rinfo
+                else:
+                    rc["lastMessage"].pop("reactionInfo", None)
+
+        self._emit_frame(155, {"chatId": cid, "messageId": mid, "reactionInfo": rinfo if rinfo.get("counters") else None})
+        return rinfo
 
     def typing(self, chat_id: int, activity: str | None = None, pause_s: float = 0.0) -> _TypingHold:
         act_map = {
@@ -1203,10 +1467,14 @@ class MaxTab:
         for u in getattr(res, "users", None) or []:
             uobj = _entity_to_user_obj(u)
             self._users[uobj.id] = uobj
+            if uobj.is_bot:
+                continue
             out.append({"id": uobj.id, "type": "USER", "name": uobj.name, "phone": uobj.phone, "username": uobj.username, "avatar": uobj.base_url})
         for c in getattr(res, "chats", None) or []:
             cid = int(utils.get_peer_id(c))
             rc = self._cache_entity_chat(cid, c)
+            if not shown_in_app(rc.get("type"), rc.get("owner"), self.me_id, chat_id=cid):
+                continue
             out.append({"id": cid, "type": rc["type"], "name": rc["title"], "avatar": rc.get("baseIconUrl")})
         return out
 
@@ -1245,7 +1513,7 @@ class MaxTab:
     def presences(self, user_ids: list[int]) -> dict[int, dict[str, Any]]:
         return {int(u): self._presences[int(u)] for u in user_ids if int(u) in self._presences}
 
-    def read_marks(self) -> dict[int, int]:
+    async def read_marks(self, chat_id: int | None = None) -> dict[int, int]:
         return dict(self._marks)
 
     def read_by_others(self, chat_id: int) -> int:

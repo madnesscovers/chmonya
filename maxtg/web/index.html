@@ -16306,7 +16306,7 @@ function msgMenu(m, el) {
   if (S.pinned && String(S.pinned.id) === String(m.id)) opts.push(["📌  Открепить", () => { $("pin-x").onclick(new Event("x")); }]);
   else if (!m.deleted) opts.push(["📌  Закрепить", () => pinMessage(m)]);
   opts.push(["📤  Переслать в Telegram", () => forwardToTelegram(m)]);
-  if (m.mine && !m.deleted) {
+  if (!m.deleted) {
     opts.push(["🗑  Удалить у всех", () => deleteMsg(m, true)]);
     opts.push(["🗑  Удалить у меня", () => deleteMsg(m, false)]);
   }
@@ -19944,7 +19944,12 @@ async function setReaction(m, emoji) {
       body: JSON.stringify({ p, c, m: m.id, emoji }) });
     if (!d || d.ok === false) throw new Error((d && d.error) || "не удалось сохранить реакцию");
     if (d.reactions !== undefined) m.reactions = d.reactions;
+    cacheChatMsgs();
     haptic("success"); renderMsgs("keep");
+    if (S.mode === "waiting") {
+      loadWaiting().catch(() => {});
+      loadUnread().catch(() => {});
+    }
   } catch (e) {
     m.reactions = before;
     renderMsgs("keep");

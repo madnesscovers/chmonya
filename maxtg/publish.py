@@ -179,7 +179,7 @@ def main(argv: list[str]) -> int:
         print(f"Версия: {cur_v} → {new_version}" + (f" (ревизия {build_rev}, тег v{tag_version})" if build_rev else ""))
         _write_version(new_version, build_rev=build_rev)
         if notes and not silent:
-            _update_readme(new_version, notes)
+            _update_readme(tag_version, notes)
 
         print("Сборка (onedir)…")
         import shutil
@@ -212,7 +212,7 @@ def main(argv: list[str]) -> int:
         print("Упаковка быстрого патча (TG-Desktop-Patch.zip)…")
         if PATCH_ZIP_PATH.exists():
             PATCH_ZIP_PATH.unlink()
-        skip_patch_dirs = {"speech_recognition"}
+        skip_patch_dirs = {"speech_recognition", "imageio_ffmpeg"}
         with zipfile.ZipFile(PATCH_ZIP_PATH, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as pz:
             pz.write(out_dir / "TG-Desktop.exe", "TG-Desktop.exe")
             internal_dir = out_dir / "_internal"

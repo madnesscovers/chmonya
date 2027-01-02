@@ -54,23 +54,24 @@ def exe_path() -> Path:
     return Path(sys.executable)
 
 
+_BAT_ENV_BY_PATH: dict[str, dict[str, str]] = {}
+
+
 def is_patch_eligible() -> bool:
     """True if this installation already has its onedir _internal runtime so it can use the fast patch."""
     if not is_frozen():
         return False
     try:
         internal = exe_path().parent / "_internal"
-        return (
-            ((internal / "imageio_ffmpeg").is_dir() and (internal / "speech_recognition").is_dir())
-            or (internal / "torch").is_dir()
-            or (internal / "base_library.zip").is_file()
+        return (internal / "base_library.zip").is_file() and (
+            (internal / "imageio_ffmpeg").is_dir() or (internal / "torch").is_dir()
         )
     except Exception:
         return False
 
 
 def _ver(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", v or "0")[:3]) or (0,)
+    return tuple(int(x) for x in re.findall(r"\d+", v or "0")[:4]) or (0,)
 
 
 def is_newer(latest: str, current: str | None = None) -> bool:
@@ -79,8 +80,8 @@ def is_newer(latest: str, current: str | None = None) -> bool:
         rev = getattr(_ver_mod, "BUILD_REV", 0) or 0
         current = f"{_ver_mod.VERSION}.{rev}" if rev else _ver_mod.VERSION
     a, b = _ver(latest), _ver(current)
-    a += (0,) * (3 - len(a))
-    b += (0,) * (3 - len(b))
+    a += (0,) * (4 - len(a))
+    b += (0,) * (4 - len(b))
     return a > b
 
 
@@ -350,54 +351,124 @@ def _collect_same_install_pids(exe: Path) -> list[int]:
     return pids
 
 
-def _write_dir_relauncher(staging: Path, relaunch: list[str]) -> Path:
-    """onedir update: kill co-located PIDs of this exact installation (worker + GUI), then mirror the freshly-extracted
-    files over the install folder next to the exe (robocopy /E on _internal + retry copy on exe), then relaunch.
-    Full paths throughout — a detached cmd's working directory is not guaranteed. Sister workers in other folders or
-    other RDP sessions and detached cloudflared.exe processes are never touched."""
+def _choose_ascii_safe_bat_path(filename: str) -> Path:
+    """Pick a writable directory for the transient .bat script, preferring a pure-ASCII path (such as C:\\Users\\Public)
+    so cmd.exe never trips on OEM/ANSI codepage conversions when the user profile name is Cyrillic (e.g. Администратор)."""
+    import tempfile
     from maxtg.paths import data_dir
+
+    candidates: list[Path] = []
+    pub = os.environ.get("PUBLIC", "").strip()
+    if pub:
+        candidates.append(Path(pub))
+    tmp = tempfile.gettempdir()
+    if tmp:
+        candidates.append(Path(tmp))
+    dd = data_dir()
+    candidates.append(dd)
+
+    for folder in candidates:
+        try:
+            s_folder = str(folder)
+            if folder != dd and not s_folder.isascii():
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / f".tg2tg_probe_{os.getpid()}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+            return folder / filename
+        except Exception:
+            continue
+    dd.mkdir(parents=True, exist_ok=True)
+    return dd / filename
+
+
+def _write_dir_relauncher(staging: Path, relaunch: list[str]) -> Path:
+    """onedir update: kill co-located PIDs of this exact installation, mirror freshly-extracted files over the
+    install folder (robocopy /E /IS /IT on _internal + retry copy on exe), then relaunch.
+    All filesystem paths are passed via UTF-16 Win32 environment variables (`TG2TG_UPD_*`) rather than hardcoded
+    into the .bat text, so Cyrillic paths (`C:\\Users\\Администратор\\Desktop\\...`), spaces, and parentheses work
+    reliably on every Windows codepage."""
+    from maxtg.paths import data_dir
+
     exe = exe_path()
     install, exe_full, stg = str(exe.parent), str(exe), str(staging)
-    args = " ".join(f'"{a}"' for a in relaunch)
-    bat = data_dir() / "tg2tg_update.bat"  # kept OUTSIDE the install dir so the copy can't disturb the running script
+    log_dir = data_dir() / "logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    upd_log = str(log_dir / "updater_last.log")
+    args = " ".join(f'"{a}"' for a in relaunch if str(a).isascii())
+    bat = _choose_ascii_safe_bat_path(f"tg2tg_update_{os.getpid()}.bat")
     pids = _collect_same_install_pids(exe)
-    kill_block = "\r\n".join(f"taskkill /F /PID {p} >nul 2>&1" for p in pids)
+    kill_block = "\r\n".join(f"taskkill /F /PID {p} >> \"%TG2TG_UPD_LOG%\" 2>&1" for p in pids)
     bat.write_text(
         "@echo off\r\n"
-        f'cd /d "{install}"\r\n'
+        "setlocal EnableExtensions\r\n"
+        "echo [%DATE% %TIME%] TG-Desktop self-update started > \"%TG2TG_UPD_LOG%\" 2>&1\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
         f"{kill_block}\r\n"
-        "ping -n 4 127.0.0.1 >nul\r\n"
+        "ping -n 3 127.0.0.1 >nul\r\n"
         f"{kill_block}\r\n"
-        f'robocopy "{stg}\\_internal" "{install}\\_internal" /E /NFL /NDL /NJH /NJS /NP /R:10 /W:1 >nul\r\n'
-        f'robocopy "{stg}" "{install}" "{exe.name}" /NFL /NDL /NJH /NJS /NP /R:10 /W:1 >nul\r\n'
-        'set "_tries=0"\r\n'
+        "robocopy \"%TG2TG_UPD_STG%\\_internal\" \"%TG2TG_UPD_INST%\\_internal\" /E /IS /IT /NFL /NDL /NJH /NJS /NP /R:15 /W:1 >> \"%TG2TG_UPD_LOG%\" 2>&1\r\n"
+        "robocopy \"%TG2TG_UPD_STG%\" \"%TG2TG_UPD_INST%\" \"%TG2TG_UPD_EXENAME%\" /IS /IT /NFL /NDL /NJH /NJS /NP /R:15 /W:1 >> \"%TG2TG_UPD_LOG%\" 2>&1\r\n"
+        "set \"_tries=0\"\r\n"
         ":copy_exe\r\n"
-        f'copy /y "{stg}\\{exe.name}" "{exe_full}" >nul 2>&1\r\n'
-        "if errorlevel 1 if %_tries% LSS 8 (\r\n"
-        "  set /a _tries+=1\r\n"
-        "  ping -n 2 127.0.0.1 >nul\r\n"
-        "  goto copy_exe\r\n"
-        ")\r\n"
-        "set TG2TG_UPDATED=1\r\n"
-        f'start "" "{exe_full}" {args}\r\n'
-        f'rmdir /s /q "{stg}" >nul 2>&1\r\n'
-        'del "%~f0"\r\n',
-        encoding="ascii", errors="ignore")
+        "copy /y \"%TG2TG_UPD_STG%\\%TG2TG_UPD_EXENAME%\" \"%TG2TG_UPD_EXE%\" >> \"%TG2TG_UPD_LOG%\" 2>&1\r\n"
+        "if not errorlevel 1 goto :launch_app\r\n"
+        "if %_tries% GEQ 15 goto :launch_app\r\n"
+        "set /a _tries+=1\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        "goto :copy_exe\r\n"
+        ":launch_app\r\n"
+        "set \"TG2TG_UPDATED=1\"\r\n"
+        f"echo [%DATE% %TIME%] Relaunching \"%TG2TG_UPD_EXE%\" {args} >> \"%TG2TG_UPD_LOG%\" 2>&1\r\n"
+        f"start \"\" /D \"%TG2TG_UPD_INST%\" \"%TG2TG_UPD_EXE%\" {args}\r\n"
+        "rmdir /s /q \"%TG2TG_UPD_STG%\" >nul 2>&1\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n",
+        encoding="ascii",
+        errors="ignore",
+    )
+    _BAT_ENV_BY_PATH[str(bat)] = {
+        "TG2TG_UPD_STG": stg,
+        "TG2TG_UPD_INST": install,
+        "TG2TG_UPD_EXE": exe_full,
+        "TG2TG_UPD_EXENAME": exe.name,
+        "TG2TG_UPD_LOG": upd_log,
+    }
     return bat
 
 
 def _spawn_detached_bat(bat: Path) -> None:
-    # CREATE_NO_WINDOW hides the cmd window; CREATE_NEW_PROCESS_GROUP detaches it so it survives when we are killed.
-    # (DETACHED_PROCESS must NOT be combined with CREATE_NO_WINDOW — together Windows ignores them and a visible
-    # console pops up, which is what showed the ping output.)
+    import tempfile
+    import threading
+
+    # CREATE_NO_WINDOW hides cmd.exe's console without setting STARTUPINFO.wShowWindow=SW_HIDE (which could hide
+    # the relaunched Tkinter GUI window on `start ""`); CREATE_NEW_PROCESS_GROUP detaches it from our Ctrl+C group.
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    startupinfo = None
-    if hasattr(subprocess, "STARTUPINFO"):
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # SW_HIDE — belt and suspenders
-    subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(exe_path().parent), close_fds=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=flags, startupinfo=startupinfo)
+    child_env = os.environ.copy()
+    extra_env = _BAT_ENV_BY_PATH.pop(str(bat), None)
+    if extra_env:
+        child_env.update(extra_env)
+    safe_cwd = str(bat.parent if str(bat.parent).isascii() else Path(tempfile.gettempdir()))
+    subprocess.Popen(
+        ["cmd.exe", "/d", "/c", str(bat)],
+        cwd=safe_cwd,
+        env=child_env,
+        close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    # Schedule prompt self-exit when running as a real packaged .exe so all DLL/EXE file locks release immediately
+    if is_frozen() and "pytest" not in sys.modules:
+        def _self_exit() -> None:
+            time.sleep(0.65)
+            os._exit(0)
+
+        threading.Thread(target=_self_exit, daemon=True, name="tg2tg-upd-exit").start()
 
 
 def _extract_zip_sync(data: bytes, staging: Path) -> None:
@@ -405,6 +476,23 @@ def _extract_zip_sync(data: bytes, staging: Path) -> None:
     import zipfile
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         z.extractall(staging)
+
+
+def _normalize_staging_root(staging: Path, exe_name: str) -> Path:
+    """Resolve single top-level directory inside zip and handle user-renamed executables (e.g. TG-Desktop (1).exe)."""
+    if (staging / exe_name).is_file():
+        return staging
+    subs = [d for d in staging.iterdir() if d.is_dir()]
+    if len(subs) == 1 and ((subs[0] / exe_name).is_file() or (subs[0] / "TG-Desktop.exe").is_file()):
+        staging = subs[0]
+    if not (staging / exe_name).is_file():
+        if (staging / "TG-Desktop.exe").is_file():
+            (staging / "TG-Desktop.exe").replace(staging / exe_name)
+        elif exe_name.lower().replace("_", "-").startswith("max-joiner") and (staging / "MAX-Joiner.exe").is_file():
+            (staging / "MAX-Joiner.exe").replace(staging / exe_name)
+        else:
+            raise RuntimeError(f"в обновлении нет {exe_name}")
+    return staging
 
 
 def apply_update(data: bytes, relaunch: list[str], on_status: Any = None) -> None:
@@ -416,15 +504,7 @@ def apply_update(data: bytes, relaunch: list[str], on_status: Any = None) -> Non
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
     _extract_zip_sync(data, staging)
-    exe_name = exe_path().name
-    if not (staging / exe_name).is_file():  # tolerate a single top-level folder inside the zip
-        subs = [d for d in staging.iterdir() if d.is_dir()]
-        if len(subs) == 1 and (subs[0] / exe_name).is_file():
-            staging = subs[0]
-        elif exe_name.lower().replace("_", "-").startswith("max-joiner") and (staging / "MAX-Joiner.exe").is_file():
-            (staging / "MAX-Joiner.exe").replace(staging / exe_name)
-        else:
-            raise RuntimeError(f"в обновлении нет {exe_name}")
+    staging = _normalize_staging_root(staging, exe_path().name)
     if not (staging / "_internal").is_dir():
         raise RuntimeError("в обновлении нет папки _internal")
     if on_status:
@@ -450,15 +530,7 @@ async def apply_update_async(data: bytes, relaunch: list[str], on_status: Any = 
         shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
     await asyncio.to_thread(_extract_zip_sync, data, staging)
-    exe_name = exe_path().name
-    if not (staging / exe_name).is_file():
-        subs = [d for d in staging.iterdir() if d.is_dir()]
-        if len(subs) == 1 and (subs[0] / exe_name).is_file():
-            staging = subs[0]
-        elif exe_name.lower().replace("_", "-").startswith("max-joiner") and (staging / "MAX-Joiner.exe").is_file():
-            (staging / "MAX-Joiner.exe").replace(staging / exe_name)
-        else:
-            raise RuntimeError(f"в обновлении нет {exe_name}")
+    staging = _normalize_staging_root(staging, exe_path().name)
     if not (staging / "_internal").is_dir():
         raise RuntimeError("в обновлении нет папки _internal")
     if on_status:
@@ -472,24 +544,29 @@ async def apply_update_async(data: bytes, relaunch: list[str], on_status: Any = 
 
 
 def _write_restarter(relaunch: list[str]) -> Path:
-    """Kill co-located processes of THIS installation and relaunch the SAME exe (no swap, no temp deletion).
-    Used to restart after a restore so the stores reload without disturbing sister workers on the same host."""
-    from maxtg.paths import data_dir
+    """Kill co-located processes of THIS installation and relaunch the SAME exe (Unicode-safe via env vars)."""
     exe = exe_path()
-    bat = data_dir() / "tg2tg_restart.bat"
-    args = " ".join(f'"{a}"' for a in relaunch)
+    bat = _choose_ascii_safe_bat_path(f"tg2tg_restart_{os.getpid()}.bat")
+    args = " ".join(f'"{a}"' for a in relaunch if str(a).isascii())
     pids = _collect_same_install_pids(exe)
     kill_block = "\r\n".join(f"taskkill /F /PID {p} >nul 2>&1" for p in pids)
     bat.write_text(
         "@echo off\r\n"
-        f'cd /d "{exe.parent}"\r\n'
+        "setlocal EnableExtensions\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
         f"{kill_block}\r\n"
-        "ping -n 4 127.0.0.1 >nul\r\n"
+        "ping -n 3 127.0.0.1 >nul\r\n"
         f"{kill_block}\r\n"
-        "set TG2TG_UPDATED=1\r\n"
-        f'start "" "{exe}" {args}\r\n'
-        'del "%~f0"\r\n',
-        encoding="ascii", errors="ignore")
+        "set \"TG2TG_UPDATED=1\"\r\n"
+        f"start \"\" /D \"%TG2TG_UPD_INST%\" \"%TG2TG_UPD_EXE%\" {args}\r\n"
+        "del \"%~f0\" >nul 2>&1\r\n",
+        encoding="ascii",
+        errors="ignore",
+    )
+    _BAT_ENV_BY_PATH[str(bat)] = {
+        "TG2TG_UPD_INST": str(exe.parent),
+        "TG2TG_UPD_EXE": str(exe),
+    }
     return bat
 
 

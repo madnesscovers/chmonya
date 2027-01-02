@@ -145,14 +145,15 @@ class FakeTelethonClient:
                 continue
             last_m = msgs[-1] if msgs else None
             dlg_raw = SimpleNamespace(read_outbox_max_id=999999, read_inbox_max_id=0, notify_settings=None)
+            p_title = getattr(peer, "title", None) or f"{getattr(peer, 'first_name', '')} {getattr(peer, 'last_name', '')}".strip()
             out.append(
                 SimpleNamespace(
                     id=cid,
                     entity=peer,
-                    is_user=True,
-                    is_group=False,
-                    is_channel=False,
-                    name=f"{peer.first_name} {peer.last_name}".strip(),
+                    is_user=hasattr(peer, "first_name"),
+                    is_group=not hasattr(peer, "first_name") and not getattr(peer, "broadcast", False),
+                    is_channel=bool(getattr(peer, "broadcast", False)),
+                    name=p_title,
                     message=last_m,
                     unread_count=1 if (last_m and not last_m.out) else 0,
                     pinned=False,
@@ -235,6 +236,11 @@ class FakeTelethonClient:
         raise ValueError("msg not found")
 
     async def delete_messages(self, entity: Any, message_ids: list[int], revoke: bool = True):
+        self.sent_calls.append({"kind": "delete", "entity": entity, "ids": list(message_ids), "revoke": bool(revoke)})
+        if entity is None:
+            for cid in list(self._messages.keys()):
+                self._messages[cid] = [m for m in self._messages.get(cid, []) if m.id not in set(message_ids)]
+            return
         cid = int(entity.id if hasattr(entity, "id") else entity)
         self._messages[cid] = [m for m in self._messages.get(cid, []) if m.id not in set(message_ids)]
 
@@ -245,6 +251,20 @@ class FakeTelethonClient:
         self.rpc_requests.append(req)
         if req_name == "GetDialogFiltersRequest":
             return SimpleNamespace(filters=[])
+        if req_name == "SendReactionRequest":
+            cid = int(req.peer.id if hasattr(req.peer, "id") else req.peer)
+            mid = int(req.msg_id)
+            r_list = getattr(req, "reaction", None) or []
+            em = getattr(r_list[0], "emoticon", None) if r_list else None
+            for m in self._messages.get(cid, []):
+                if m.id == mid:
+                    if em:
+                        m.reactions = SimpleNamespace(
+                            results=[SimpleNamespace(reaction=SimpleNamespace(emoticon=em), count=1, chosen_order=0)]
+                        )
+                    else:
+                        m.reactions = None
+            return SimpleNamespace(updates=[])
         return True
 
 
@@ -534,3 +554,241 @@ def test_end_to_end_webapp_colors_aliases_archive_and_ai_api(isolated_env: Path,
         archive.close()
 
     asyncio.run(_scenario())
+
+
+def test_delete_reactions_waiting_persist_and_bot_channel_group_filters(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify:
+    1) Deleting both own and incoming messages works and passes exact `revoke=all` (True -> revoke=True, False -> revoke=False).
+    2) Placing a reaction returns non-null `reactions`, immediately removes the chat from «Ждут» (`/api/waiting`),
+       persists in `archive.db`, and NEVER resurrects into «Ждут» on warm/archive restore.
+    3) All bots (`User.bot=True` / `@*bot`), all channels (`broadcast=True`, even owned!), and read-only groups
+       are hidden, while groups where the user CAN write (both admin and regular member) remain visible & writable.
+    """
+    import maxtg.maxweb as maxweb_mod
+    from maxtg import vault
+    from maxtg.archive import Archive
+    from maxtg.maxweb import MaxTab
+    from maxtg.relay import Relay
+    from maxtg.webapp import MiniApp
+
+    async def _scenario() -> None:
+        pid = 7009009
+        lead_id = 555111222
+        bot_id = 555333444
+        own_chan_id = -100111222333
+        ro_group_id = -100444555666
+        writable_member_group_id = -100777888999
+
+        me = FakeTelethonUser(pid, "Оператор", "Один", username="operator_one", phone="79991112233")
+        lead = FakeTelethonUser(lead_id, "Клиент", "Живой", username="real_human_lead", phone="79994445566")
+        bot_user = FakeTelethonUser(bot_id, "Helper", "Bot", username="helper_notify_bot")
+        bot_user.bot = True
+
+        now_dt = datetime.datetime(2026, 12, 20, 12, 0, tzinfo=datetime.timezone.utc)
+        own_channel = tl_types.Channel(
+            id=111222333,
+            title="Мой Канал Новостей",
+            photo=tl_types.ChatPhotoEmpty(),
+            date=now_dt,
+            creator=True,
+            broadcast=True,
+            megagroup=False,
+            access_hash=111,
+        )
+        ro_group = tl_types.Channel(
+            id=444555666,
+            title="Read-Only Чат Объявлений",
+            photo=tl_types.ChatPhotoEmpty(),
+            date=now_dt,
+            creator=False,
+            broadcast=False,
+            megagroup=True,
+            access_hash=222,
+            default_banned_rights=tl_types.ChatBannedRights(until_date=None, send_messages=True, send_plain=True),
+        )
+        writable_group = tl_types.Channel(
+            id=777888999,
+            title="Рабочая Группа (можно писать)",
+            photo=tl_types.ChatPhotoEmpty(),
+            date=now_dt,
+            creator=False,
+            broadcast=False,
+            megagroup=True,
+            access_hash=333,
+            default_banned_rights=tl_types.ChatBannedRights(until_date=None, send_messages=False, send_plain=False),
+        )
+
+        m_in_1 = FakeTelethonMessage(201, lead_id, lead_id, "Привет, хочу оплатить", out=False, sender=lead)
+        m_out_2 = FakeTelethonMessage(202, lead_id, pid, "Здравствуйте, реквизиты ниже", out=True, sender=me)
+        m_in_3 = FakeTelethonMessage(203, lead_id, lead_id, "Перевёл, проверьте!", out=False, sender=lead)
+
+        m_bot = FakeTelethonMessage(301, bot_id, bot_id, "Bot notification", out=False, sender=bot_user)
+        m_chan = FakeTelethonMessage(401, own_chan_id, pid, "Пост в канале", out=True, sender=me)
+        m_rog = FakeTelethonMessage(501, ro_group_id, lead_id, "Только админы пишут", out=False, sender=lead)
+        m_wg = FakeTelethonMessage(601, writable_member_group_id, lead_id, "Всем привет в группе!", out=False, sender=lead)
+
+        peers_map: dict[int, Any] = {
+            lead_id: lead,
+            bot_id: bot_user,
+            own_chan_id: own_channel,
+            ro_group_id: ro_group,
+            writable_member_group_id: writable_group,
+        }
+        msgs_map = {
+            lead_id: [m_in_1, m_out_2, m_in_3],
+            bot_id: [m_bot],
+            own_chan_id: [m_chan],
+            ro_group_id: [m_rog],
+            writable_member_group_id: [m_wg],
+        }
+
+        fake_cl = FakeTelethonClient(me, peers_map, msgs_map)
+        monkeypatch.setattr(maxweb_mod, "make_telethon_client", lambda sp, px=None, **kw: fake_cl)
+
+        sdir = isolated_env / "sessions"
+        sdir.mkdir(parents=True, exist_ok=True)
+        sf = sdir / f"tg_{pid}.session"
+        sf.write_bytes(b"sqlite")
+
+        tab = MaxTab(pid, sf)
+        await tab.start()
+
+        owner_id = 999000111
+        relay = Relay(None, owner_id, include_groups=True, big=None)
+        relay.tabs[pid] = tab
+        relay.names[pid] = tab.name
+        archive = Archive(isolated_env / "archive")
+        mini = MiniApp(relay, "", owner_id)
+        mini.archive = archive
+        mini.booting = False
+        relay.mini = mini
+        relay.archive = archive
+        api_key = vault.get_or_create_api_key()
+
+        async with TestClient(TestServer(mini.app)) as client:
+            # 1. Check /api/allchats & /api/chats: bot, own channel, and read-only group MUST be hidden;
+            # human lead + writable member group MUST be visible!
+            r_all = await client.get("/api/allchats", headers={"X-API-Key": api_key})
+            assert r_all.status == 200
+            all_ids = {c["id"] for c in (await r_all.json())["chats"]}
+            assert lead_id in all_ids
+            assert writable_member_group_id in all_ids
+            assert bot_id not in all_ids, "Bots must be hidden!"
+            assert own_chan_id not in all_ids, "Channels must be hidden!"
+            assert ro_group_id not in all_ids, "Read-only groups must be hidden!"
+
+            # Opening writable group history succeeds without AttributeError and has canWrite=True
+            r_gh = await client.get(f"/api/history?p={pid}&c={writable_member_group_id}", headers={"X-API-Key": api_key})
+            assert r_gh.status == 200
+            d_gh = await r_gh.json()
+            assert d_gh["canWrite"] is True
+
+            # 2. Check «Ждут» (/api/waiting): lead is currently waiting (last msg is m_in_3 from lead), bot is NOT in waiting
+            r_w1 = await client.get("/api/waiting", headers={"X-API-Key": api_key})
+            assert r_w1.status == 200
+            w1_ids = {c["id"] for c in (await r_w1.json())["chats"]}
+            assert w1_ids == {lead_id}
+
+            # 3. Put reaction 👍 on m_in_3 -> must return non-null reactions AND remove chat from «Ждут» permanently
+            r_rx = await client.post(
+                "/api/react",
+                headers={"X-API-Key": api_key},
+                json={"p": pid, "c": lead_id, "m": 203, "emoji": "👍"},
+            )
+            assert r_rx.status == 200
+            d_rx = await r_rx.json()
+            assert d_rx["ok"] is True
+            assert d_rx["reactions"] == {"list": [["👍", 1]], "mine": "👍"}
+
+            r_w2 = await client.get("/api/waiting", headers={"X-API-Key": api_key})
+            assert (await r_w2.json())["chats"] == [], "Reacted chat must leave «Ждут»!"
+
+            # Simulate cold/warm restore from archive.db: clear in-memory list caches and check warm_chats_for_account
+            await asyncio.sleep(0.1)
+            mini._unread.clear()
+            mini._allchats.clear()
+            mini._chats1.clear()
+            warm_dialogs = archive.warm_chats_for_account(pid, me_id=pid, dialogs_only=True)
+            lead_warm = next(c for c in warm_dialogs if c["id"] == lead_id)
+            assert (lead_warm["lastMessage"].get("reactionInfo") or {}).get("yourReaction") == "👍"
+
+            r_w3 = await client.get("/api/waiting", headers={"X-API-Key": api_key})
+            assert (await r_w3.json())["chats"] == [], "Reacted chat must NOT resurrect into «Ждут» after restore!"
+
+            # 4. Delete own message (all=True -> revoke=True) AND incoming client message (all=False -> revoke=False)
+            r_del_own = await client.post(
+                "/api/delete",
+                headers={"X-API-Key": api_key},
+                json={"p": pid, "c": lead_id, "m": 202, "t": int(m_out_2.date.timestamp() * 1000), "all": True},
+            )
+            assert r_del_own.status == 200 and (await r_del_own.json())["ok"] is True
+            del_call_1 = [c for c in fake_cl.sent_calls if c["kind"] == "delete"][-1]
+            assert del_call_1["ids"] == [202] and del_call_1["revoke"] is True
+
+            r_del_in = await client.post(
+                "/api/delete",
+                headers={"X-API-Key": api_key},
+                json={"p": pid, "c": lead_id, "m": 201, "t": int(m_in_1.date.timestamp() * 1000), "all": False},
+            )
+            assert r_del_in.status == 200 and (await r_del_in.json())["ok"] is True
+            del_call_2 = [c for c in fake_cl.sent_calls if c["kind"] == "delete"][-1]
+            assert del_call_2["ids"] == [201] and del_call_2["revoke"] is False
+
+        await tab.close()
+        archive.close()
+
+    asyncio.run(_scenario())
+
+
+def test_updater_unicode_cyrillic_paths_and_version_cmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Windows self-updater handles Cyrillic install & staging paths (`Администратор\\Рабочий стол`) without
+    stripping characters, replaces `TG-Desktop.exe` + `_internal`, and compares 4-part versions."""
+    import subprocess
+    import time
+    from maxtg import updater
+
+    assert updater.is_newer("1.0-4", "1.0.3") is True
+    assert updater.is_newer("1.0-3", "1.0.3") is False
+    assert updater.is_newer("1.0.1-2", "1.0.1.1") is True
+
+    cyr_root = tmp_path / "Администратор" / "Рабочий стол" / "ТГ Десктоп (1)"
+    inst = cyr_root / "TG-Desktop"
+    stg = cyr_root / "AppData_tg_desktop_bridge" / "update_staging"
+    (inst / "_internal").mkdir(parents=True)
+    (stg / "_internal").mkdir(parents=True)
+    fake_exe = inst / "TG-Desktop.exe"
+    fake_exe.write_bytes(b"OLD_BIN_103")
+    (inst / "_internal" / "marker.txt").write_text("old_103", encoding="utf-8")
+    (stg / "TG-Desktop.exe").write_bytes(b"NEW_BIN_104")
+    (stg / "_internal" / "marker.txt").write_text("new_104", encoding="utf-8")
+
+    monkeypatch.setattr(updater, "exe_path", lambda: fake_exe)
+    monkeypatch.setattr(updater, "_collect_same_install_pids", lambda _e: [])
+
+    bat = updater._write_dir_relauncher(stg, ["--autostart"])
+    bat_text = bat.read_text(encoding="ascii")
+    assert bat_text.isascii()
+    assert "%TG2TG_UPD_STG%" in bat_text and "%TG2TG_UPD_EXE%" in bat_text
+
+    # Replace the final `start "" ...` line with `start "" /D "%TG2TG_UPD_INST%" cmd.exe ...` so we test `start /D` without running dummy bytes
+    bat.write_text(
+        bat_text.replace(
+            'start "" /D "%TG2TG_UPD_INST%" "%TG2TG_UPD_EXE%" "--autostart"',
+            'start "" /D "%TG2TG_UPD_INST%" cmd.exe /c "echo LAUNCH_OK > relaunch_ok.txt"',
+        ),
+        encoding="ascii",
+    )
+    updater._spawn_detached_bat(bat)
+
+    deadline = time.time() + 12.0
+    while time.time() < deadline:
+        if (inst / "relaunch_ok.txt").is_file() and not bat.exists():
+            break
+        time.sleep(0.25)
+
+    assert fake_exe.read_bytes() == b"NEW_BIN_104"
+    assert (inst / "_internal" / "marker.txt").read_text(encoding="utf-8") == "new_104"
+    assert (inst / "relaunch_ok.txt").is_file()
+    assert not stg.exists()

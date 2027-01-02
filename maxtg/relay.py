@@ -168,7 +168,7 @@ class Relay:
         if tab.me_id is not None and msg.sender == tab.me_id:
             return False
         ct_norm = str(getattr(chat_type, "value", chat_type) or "").strip().upper()
-        if msg.sender is None or msg.type == "CHANNEL" or ct_norm == "CHANNEL":
+        if msg.sender is None or msg.type in ("CHANNEL", "BOT") or ct_norm in ("CHANNEL", "BOT"):
             return False
         if int(msg.sender or 0) in self.SILENT_POSTER_PEERS:
             return False
@@ -1152,15 +1152,18 @@ class Relay:
 
 
 def shown_in_app(chat_type: Any, owner: Any, me: Any, *, chat_id: Any = None) -> bool:
-    """The mini app and notifications allow dialogs and ONLY groups/channels created by this profile (`owner == me`)."""
+    """Allow human personal dialogs and groups where this profile can write (`owner == me`).
+    All bots (`BOT`) and broadcast channels (`CHANNEL`) are hidden everywhere."""
     ct = str(getattr(chat_type, "value", chat_type) or "").strip().upper()
-    is_group_or_chan = ct in ("CHAT", "CHANNEL", "GROUP", "SUPERGROUP")
-    if not is_group_or_chan and chat_id is not None and ct != "DIALOG":
+    if ct in ("BOT", "CHANNEL"):
+        return False
+    is_group = ct in ("CHAT", "GROUP", "SUPERGROUP")
+    if not is_group and chat_id is not None and ct not in ("DIALOG", "PRIVATE"):
         try:
-            is_group_or_chan = int(chat_id) < 0
+            is_group = int(chat_id) < 0
         except (TypeError, ValueError):
-            is_group_or_chan = False
-    if is_group_or_chan:
+            is_group = False
+    if is_group:
         if owner is None or me is None:
             return False
         try:

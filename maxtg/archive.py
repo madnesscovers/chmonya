@@ -71,7 +71,7 @@ CREATE INDEX IF NOT EXISTS contact_accounts_pid ON contact_accounts (pid, last_t
 CREATE INDEX IF NOT EXISTS contact_accounts_last_time ON contact_accounts (last_time DESC, user_id);
 CREATE TABLE IF NOT EXISTS messages (
   pid INTEGER, chat_id INTEGER, msg_id TEXT, time INTEGER, sender INTEGER, text TEXT, orig_text TEXT,
-  kind TEXT, attaches TEXT, link TEXT, edited INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, saved INTEGER,
+  kind TEXT, attaches TEXT, link TEXT, reactions TEXT, edited INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, saved INTEGER,
   PRIMARY KEY (pid, msg_id));
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (pid, chat_id, time);
 CREATE INDEX IF NOT EXISTS messages_chat_alive ON messages (pid, chat_id, deleted, time DESC);
@@ -322,6 +322,19 @@ class Archive:
         have_a = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
         if "folder" not in have_a:
             self.db.execute("ALTER TABLE accounts ADD COLUMN folder TEXT")
+        have_m = {r[1] for r in self.db.execute("PRAGMA table_info(messages)")}
+        if "reactions" not in have_m:
+            self.db.execute("ALTER TABLE messages ADD COLUMN reactions TEXT")
+        try:
+            # Mark any legacy archived bot dialogs (@*bot in link or about) as type='BOT' so cold startup never surfaces bots
+            self.db.execute(
+                "UPDATE chats SET type='BOT', owner=0 WHERE type='DIALOG' AND peer_id IN ("
+                "SELECT user_id FROM contacts WHERE "
+                "(link IS NOT NULL AND LOWER(TRIM(link)) LIKE '%bot') "
+                "OR (about IS NOT NULL AND LOWER(TRIM(about)) LIKE '@%bot'))"
+            )
+        except Exception:
+            pass
         # Composite covering indexes for frequent People / Lost / History / Account-Chats lookups
         self.db.executescript("""
             CREATE INDEX IF NOT EXISTS chats_peer_type_pid ON chats (peer_id, type, pid, gone);
@@ -2213,8 +2226,10 @@ class Archive:
                     ia_copy["_fwd_msg_id"] = fwd_msg
                 attaches.append(ia_copy)
         status = m.get("status")
+        r_info = m.get("reactionInfo")
+        r_json = json.dumps(r_info, ensure_ascii=False) if (isinstance(r_info, dict) and r_info.get("counters")) else None
         with self._write_lock:
-            row = self.db.execute("SELECT text, orig_text, deleted FROM messages WHERE pid=? AND msg_id=?", (pid, mid)).fetchone()
+            row = self.db.execute("SELECT text, orig_text, deleted, reactions FROM messages WHERE pid=? AND msg_id=?", (pid, mid)).fetchone()
             if row is not None:
                 now_ms = int(time.time() * 1000)
                 if status == "REMOVED" and not row["deleted"]:
@@ -2225,8 +2240,13 @@ class Archive:
                 elif text and text != row["text"]:
                     self.db.execute(
                         "UPDATE messages SET text=?, orig_text=COALESCE(orig_text, ?), edited=1, "
-                        "saved=MAX(COALESCE(saved, 0), ?) WHERE pid=? AND msg_id=?",
-                        (text, row["text"], now_ms, pid, mid),
+                        "reactions=COALESCE(?, reactions), saved=MAX(COALESCE(saved, 0), ?) WHERE pid=? AND msg_id=?",
+                        (text, row["text"], r_json, now_ms, pid, mid),
+                    )
+                elif "reactionInfo" in m and r_json != row["reactions"]:
+                    self.db.execute(
+                        "UPDATE messages SET reactions=?, saved=MAX(COALESCE(saved, 0), ?) WHERE pid=? AND msg_id=?",
+                        (r_json, now_ms, pid, mid),
                     )
                 self._maybe_commit()
                 return []
@@ -2245,10 +2265,10 @@ class Archive:
                     "id": inner.get("id"),
                 }
             self.db.execute(
-                "INSERT INTO messages (pid, chat_id, msg_id, time, sender, text, kind, attaches, link, edited, deleted, saved) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages (pid, chat_id, msg_id, time, sender, text, kind, attaches, link, reactions, edited, deleted, saved) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, chat_id, mid, t, sender, text, _kind(attaches), json.dumps([_slim(a) for a in attaches], ensure_ascii=False),
-                 json.dumps(slim_link, ensure_ascii=False) if slim_link else None, int(status == "EDITED"),
+                 json.dumps(slim_link, ensure_ascii=False) if slim_link else None, r_json, int(status == "EDITED"),
                  int(status == "REMOVED"), int(time.time() * 1000)))
             # The presence of a message confirms the chat is active: reset gone and ensure peer_id is set
             self.db.execute("UPDATE chats SET newest=MAX(newest, ?), oldest=CASE WHEN oldest=0 OR oldest>? THEN ? ELSE oldest END, "
@@ -2304,6 +2324,8 @@ class Archive:
         with self._write_lock:
             for u in users:
                 if isinstance(u, dict):
+                    if u.get("is_bot") or u.get("bot"):
+                        continue
                     uid = u.get("id")
                     if not uid:
                         continue
@@ -2311,7 +2333,10 @@ class Archive:
                     raw_phone = u.get("phone")
                     phone = (str(raw_phone) if str(raw_phone).startswith("+") else f"+{raw_phone}") if raw_phone else None
                     seen = (u.get("presence") or {}).get("seen") or u.get("seen")
-                    link_val = str(u["link"]) if u.get("link") else None
+                    un_d = str(u.get("username") or "").strip().lstrip("@")
+                    if un_d.lower().endswith("bot"):
+                        continue
+                    link_val = str(u["link"]) if u.get("link") else (f"@{un_d}" if un_d else None)
                     about = u.get("description")
                     avatar_url = (
                         u.get("baseUrl")
@@ -2323,6 +2348,8 @@ class Archive:
                         or None
                     )
                 else:
+                    if getattr(u, "is_bot", False) or getattr(u, "bot", False):
+                        continue
                     uid = getattr(u, "id", None)
                     if not uid:
                         continue
@@ -2330,7 +2357,10 @@ class Archive:
                     raw_phone = getattr(u, "phone", None)
                     phone = (str(raw_phone) if str(raw_phone).startswith("+") else f"+{raw_phone}") if raw_phone else None
                     seen = getattr(u, "seen", None)
-                    link_val = str(getattr(u, "link", "")) if getattr(u, "link", None) else None
+                    un_u = str(getattr(u, "username", "") or "").strip().lstrip("@")
+                    if un_u.lower().endswith("bot"):
+                        continue
+                    link_val = str(getattr(u, "link", "")) if getattr(u, "link", None) else (f"@{un_u}" if un_u else None)
                     about = getattr(u, "description", None)
                     avatar_url = getattr(u, "base_url", None) or getattr(u, "base_raw_url", None)
                 in_contacts = 1 if (phone or seen) else 0
@@ -2433,6 +2463,18 @@ class Archive:
     def has_chat_avatar(self, pid: int, chat_id: int) -> bool:
         return self.get_avatar_path(pid=pid, chat_id=chat_id) is not None
 
+    def set_reaction(self, pid: int, chat_id: int, msg_id: int | str, reaction_info: dict | None) -> None:
+        """Persist updated `reactionInfo` JSON on a message so warm startup and «Ждут» never lose reactions."""
+        mid = str(msg_id)
+        r_json = json.dumps(reaction_info, ensure_ascii=False) if (isinstance(reaction_info, dict) and reaction_info.get("counters")) else None
+        now_ms = int(time.time() * 1000)
+        with self._write_lock:
+            self.db.execute(
+                "UPDATE messages SET reactions=?, saved=MAX(COALESCE(saved, 0), ?) WHERE pid=? AND msg_id=?",
+                (r_json, now_ms, int(pid), mid),
+            )
+            self._maybe_commit()
+
     def ingest_live_snapshot(
         self,
         pid: int,
@@ -2451,14 +2493,29 @@ class Archive:
             for c in chats or []:
                 if not isinstance(c, dict) or c.get("id") is None:
                     continue
-                if (c.get("type") in ("CHANNEL", "CHAT", "GROUP", "SUPERGROUP") or int(c["id"]) < 0) and (
+                ct_up = str(c.get("type") or "").upper()
+                if ct_up in ("BOT", "CHANNEL"):
+                    # Keep existing row's type updated so previously-saved dialogs get hidden, don't insert new ones
+                    self.db.execute(
+                        "UPDATE chats SET type=?, owner=0 WHERE pid=? AND chat_id=?",
+                        (ct_up, int(pid), int(c["id"])),
+                    )
+                    continue
+                if (ct_up in ("CHAT", "GROUP", "SUPERGROUP") or int(c["id"]) < 0) and (
                     c.get("owner") is None
                     or me_id is None
                     or int(c.get("owner") or 0) <= 0
                     or int(c.get("owner") or 0) != int(me_id or 0)
                 ):
+                    self.db.execute(
+                        "UPDATE chats SET owner=0 WHERE pid=? AND chat_id=?",
+                        (int(pid), int(c["id"])),
+                    )
                     continue
                 self.chat(int(pid), me_id, c)
+                lm_c = c.get("lastMessage")
+                if isinstance(lm_c, dict) and lm_c.get("id") is not None:
+                    self.message(int(pid), me_id, int(c["id"]), lm_c)
             if users:
                 self.contacts(users)
             for cid, msgs in (messages_by_chat or {}).items():
@@ -4100,16 +4157,21 @@ class Archive:
         else:
             type_cond = (
                 "AND ((ch.type = 'DIALOG' AND ch.chat_id > 0) "
-                "OR (ch.type IN ('CHAT', 'CHANNEL') AND ch.owner IS NOT NULL AND ch.owner = ?))"
+                "OR (ch.type = 'CHAT' AND ch.owner IS NOT NULL AND ch.owner = ?))"
             )
             q_args = (int(pid), int(me_id), int(limit))
         rows = rdb.execute(
             f"""
             SELECT ch.chat_id, ch.type, ch.title, ch.peer_id, ch.owner, ch.status, ch.newest,
-                   m.msg_id, m.time AS m_time, m.sender AS m_sender, m.text AS m_text, m.attaches AS m_attaches
+                   m.msg_id, m.time AS m_time, m.sender AS m_sender, m.text AS m_text,
+                   m.attaches AS m_attaches, m.reactions AS m_reactions
             FROM chats ch
+            LEFT JOIN contacts ct ON ct.user_id = ch.peer_id
             LEFT JOIN messages m ON m.pid = ch.pid AND m.chat_id = ch.chat_id AND m.time = ch.newest AND m.deleted = 0
-            WHERE ch.pid = ? AND ch.gone = 0 AND ch.newest > 0 {type_cond}
+            WHERE ch.pid = ? AND ch.gone = 0 AND ch.newest > 0
+              AND (ct.link IS NULL OR LOWER(TRIM(ct.link)) NOT LIKE '%bot')
+              AND (ct.about IS NULL OR LOWER(TRIM(ct.about)) NOT LIKE '@%bot')
+              {type_cond}
             GROUP BY ch.chat_id
             ORDER BY ch.newest DESC
             LIMIT ?
@@ -4132,6 +4194,12 @@ class Archive:
                     attaches = json.loads(r["m_attaches"])
                 except Exception:
                     attaches = []
+            r_info = None
+            if r["m_reactions"]:
+                try:
+                    r_info = json.loads(r["m_reactions"])
+                except Exception:
+                    r_info = None
             last_msg = None
             if r["m_time"] or r["newest"]:
                 last_msg = {
@@ -4141,6 +4209,8 @@ class Archive:
                     "text": r["m_text"] or "",
                     "attaches": attaches,
                 }
+                if isinstance(r_info, dict) and r_info.get("counters"):
+                    last_msg["reactionInfo"] = r_info
             out.append({
                 "id": cid,
                 "type": ctype,
@@ -4584,7 +4654,7 @@ class Archive:
                 f"""SELECT ca.user_id AS peer_id, ca.pid, ca.chat_id, COALESCE(ch.gone, 0) AS gone
                     FROM contact_accounts ca
                     LEFT JOIN chats ch ON ch.pid=ca.pid AND ch.chat_id=ca.chat_id
-                    WHERE ca.user_id IN ({ph}) AND ca.chat_id > 0{ca_pid_sql}""",
+                    WHERE ca.user_id IN ({ph}) AND ca.chat_id > 0 AND (ch.type IS NULL OR ch.type = 'DIALOG'){ca_pid_sql}""",
                 clean):
             if r["peer_id"]:
                 key = (int(r["peer_id"]), int(r["pid"]), int(r["chat_id"]))

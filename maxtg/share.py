@@ -41,10 +41,16 @@ class Shareable(Exception):
 
 
 async def find_message(tab: MaxTab, chat_id: int, message_id: int, time_ms: int) -> dict | None:
-    # Look around the message's own time, then a wider window, then the latest page — so a busy chat, a little
-    # clock skew, or a merged-view message whose time is approximate still resolves (not a false «не найдено»).
+    # Fast O(1) direct message-id lookup in Telethon first, then time-window fallbacks.
+    if hasattr(tab, "get_message"):
+        try:
+            direct = await tab.get_message(int(chat_id), int(message_id))
+            if isinstance(direct, dict) and str(direct.get("id")) == str(message_id):
+                return direct
+        except Exception:  # noqa: BLE001
+            pass
     want = str(message_id)
-    for before, count in ((time_ms + 1, 40), (time_ms + 120_000, 80), (None, 80)):
+    for before, count in ((time_ms + 5_000, 40), (time_ms + 120_000, 80), (None, 80)):
         try:
             for m in await tab.history(chat_id, before, count):
                 if str(m.get("id")) == want:
