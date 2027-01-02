@@ -1555,7 +1555,7 @@ def get_or_create_api_key() -> str:
 
 # ------------------------------------------------------------------ Direct tdata roots & standalone employee labels
 TDATA_ROOTS = "tdata_roots"
-TDATA_AUTO_CLOSE_EXE = "tdata_auto_close_exe"
+TDATA_AUTO_CLOSE_EXE = "tdata_auto_close_exe_v2"
 TDATA_AUTO_SCAN = "tdata_auto_scan"
 EMPLOYEE_LABELS = "employee_labels"
 
@@ -1613,7 +1613,7 @@ def remove_tdata_root(path: str) -> list[str]:
 def get_tdata_auto_close_exe() -> bool:
     with _lock:
         val = _load().get(TDATA_AUTO_CLOSE_EXE)
-    return True if val is None else bool(val)
+    return False if val is None else bool(val)
 
 
 def set_tdata_auto_close_exe(enabled: bool) -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import hashlib
 import html
 import io
 import json
@@ -71,6 +72,7 @@ from maxtg.tdata import (
     is_synthetic_tdata_uid,
     launch_desktop_telegram,
     read_tdata_accounts,
+    synthetic_uid_for_auth_key,
     write_telethon_session_from_tdata,
 )
 from maxtg.tunnel import Tunnel, preferred_port
@@ -555,17 +557,42 @@ def import_tdata_accounts_to_disk(
     new_pids: list[int] = []
     acc_summaries: list[dict[str, Any]] = []
 
+    # Reverse index `auth_key_fp -> existing_uid` so an already-migrated account (`synthetic -> real_uid`)
+    # reuses its real UID and never creates duplicate sessions, while two distinct `auth_key`s NEVER collide on one UID!
+    uid_by_auth_fp: dict[str, int] = {}
+    for k_uid, m_entry in cur_meta_all.items():
+        fp_prev = str((m_entry or {}).get("auth_key_fp") or "").strip()
+        if fp_prev and session_path_for_pid(int(k_uid)).is_file():
+            uid_by_auth_fp[fp_prev] = int(k_uid)
+
     for acc in accounts:
-        uid = int(acc.user_id)
+        auth_fp = hashlib.sha256(acc.auth_key).hexdigest()[:20]
+        if auth_fp in uid_by_auth_fp:
+            uid = uid_by_auth_fp[auth_fp]
+        else:
+            cand_uid = int(acc.user_id)
+            existing_m = cur_meta_all.get(cand_uid)
+            existing_sf = session_path_for_pid(cand_uid)
+            if existing_sf.is_file() and existing_m:
+                prev_fp = str(existing_m.get("auth_key_fp") or "").strip()
+                prev_td = os.path.normcase(str(existing_m.get("tdata_dir") or "").strip())
+                curr_td = os.path.normcase(str(acc.tdata_dir or "").strip())
+                if (prev_fp and prev_fp != auth_fp) or (not prev_fp and prev_td and curr_td and prev_td != curr_td):
+                    # Different account shares a template/placeholder user_id — isolate via synthetic UID until get_me()!
+                    cand_uid = synthetic_uid_for_auth_key(acc.auth_key)
+            uid = cand_uid
+            uid_by_auth_fp[auth_fp] = uid
+
         sess_file = session_path_for_pid(uid)
         existed_before = sess_file.is_file()
         old_meta = cur_meta_all.get(uid) or {}
         is_live_now = uid in live_tabs and getattr(live_tabs[uid], "alive", False)
 
+        prev_fp_for_uid = str(old_meta.get("auth_key_fp") or "").strip()
         should_write_session = (
             force_session_overwrite
             or not existed_before
-            or (not is_live_now and str(old_meta.get("tdata_dir") or "") != acc.tdata_dir)
+            or (not is_live_now and prev_fp_for_uid and prev_fp_for_uid != auth_fp)
             or (not is_live_now and int(old_meta.get("api_id") or 0) != TDESKTOP_API_ID)
         )
         if should_write_session:
@@ -599,18 +626,20 @@ def import_tdata_accounts_to_disk(
         if acc.exe_path and not vault.get_profile_exe_paths().get(uid):
             vault.set_profile_exe_path(uid, acc.exe_path)
 
-        save_account_meta(
-            uid,
-            source="tdata",
-            api_id=TDESKTOP_API_ID,
-            api_hash=TDESKTOP_API_HASH,
-            tdata_dir=acc.tdata_dir,
-            work_dir=acc.work_dir,
-            exe_path=acc.exe_path or str(old_meta.get("exe_path") or ""),
-            folder=eff_folder,
-            proxy=eff_proxy,
-            main_dc_id=acc.main_dc_id,
-        )
+        meta_patch = {
+            "source": "tdata",
+            "api_id": TDESKTOP_API_ID,
+            "api_hash": TDESKTOP_API_HASH,
+            "auth_key_fp": auth_fp,
+            "tdata_dir": acc.tdata_dir,
+            "work_dir": acc.work_dir,
+            "exe_path": acc.exe_path or str(old_meta.get("exe_path") or ""),
+            "folder": eff_folder,
+            "proxy": eff_proxy,
+            "main_dc_id": acc.main_dc_id,
+        }
+        save_account_meta(uid, **meta_patch)
+        cur_meta_all[uid] = {**old_meta, **meta_patch}
         imported_pids.append(uid)
         acc_summaries.append({
             "pid": uid,
@@ -848,8 +877,10 @@ class App:
                 await tab.close()
             return f"❌ {default_name}: {err_txt}"
 
-        # If `p_int` was a synthetic placeholder UID (`userId == 0` in tdata), migrate to real `tab.me_id`
-        if tab.me_id and int(tab.me_id) > 0 and int(tab.me_id) != p_int and is_synthetic_tdata_uid(p_int):
+        # If `p_int` was a synthetic placeholder UID or a template userId mismatching real `tab.me_id`, migrate to `tab.me_id`
+        if tab.me_id and int(tab.me_id) > 0 and int(tab.me_id) != p_int and (
+            is_synthetic_tdata_uid(p_int) or int(tab.me_id) not in self.relay.tabs
+        ):
             real_uid = int(tab.me_id)
             logger.info("[TG] Разрешён реальный Telegram ID %s для сессии %s (%s)", real_uid, p_int, tab.native_name)
             with contextlib.suppress(Exception):
@@ -991,8 +1022,16 @@ class App:
                     include_running=inc_run,
                     skip_workdirs=set(self._manual_desktop_pids.values()),
                 )
-                if res.get("new_pids"):
-                    logger.info("[tdata] Авто-подхват новых ТГ: найдено %d новых аккаунтов (%s)", len(res["new_pids"]), res["new_pids"])
+                sel_watch = vault.get_selected_profiles()
+                unattached = [
+                    p for p in (res.get("all_pids") or [])
+                    if p not in self.relay.tabs
+                    and p not in self._manual_desktop_pids
+                    and (not sel_watch or p in sel_watch)
+                ]
+                if res.get("new_pids") or unattached:
+                    if res.get("new_pids"):
+                        logger.info("[tdata] Авто-подхват новых ТГ: найдено %d новых аккаунтов (%s)", len(res["new_pids"]), res["new_pids"])
                     await self.refresh_profiles()
             except Exception:
                 logger.debug("[tdata] Ошибка фонового авто-сканирования папок tdata", exc_info=True)

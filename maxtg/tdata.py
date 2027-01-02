@@ -131,18 +131,18 @@ def to_file_part(key_name: bytes | str) -> str:
 def read_tdf_file(base_path: Path) -> tuple[int, bytes] | None:
     """Read and MD5-verify a Telegram Desktop `TDF$` file (`<base>s`, `<base>1`, `<base>0`, or `<base>`)."""
     base_str = str(base_path)
-    primary_s = Path(base_str + "s")
-    numbered: list[Path] = []
-    for suffix in ("1", "0", ""):
+    raw_cands: list[tuple[int, int, Path]] = []
+    for suffix in ("s", "1", "0", ""):
         cand = Path(base_str + suffix) if suffix else base_path
-        if cand.is_file() and cand != primary_s:
-            numbered.append(cand)
-    # Sort numbered transaction files (`1`, `0`) newest-first so latest write wins
-    with contextlib.suppress(OSError):
-        numbered.sort(key=lambda x: x.stat().st_mtime_ns, reverse=True)
+        with contextlib.suppress(OSError):
+            if cand.is_file():
+                st = cand.stat()
+                raw_cands.append((int(st.st_mtime_ns), 1 if suffix == "s" else 0, cand))
+    # Sort newest-first so active writes while Telegram.exe is open always pick the latest valid commit
+    raw_cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    candidates: list[Path] = [item[2] for item in raw_cands]
 
-    candidates: list[Path] = ([primary_s] if primary_s.is_file() else []) + numbered
-    # Case-insensitive fallback if a TData converter wrote lowercase hex filenames
+    # Case-insensitive fallback if a converter wrote lowercase hex filenames
     if not candidates and base_path.parent.is_dir():
         want_prefixes = {
             (base_path.name + sfx).lower()
@@ -459,14 +459,13 @@ def _extract_user_id_from_account_map(tdata_dir: Path, local_key: bytes, part: s
 
 
 def _try_parse_mtp_auth_blob(ser: bytes) -> tuple[int, int, dict[int, bytes]] | None:
-    """Parse `Account::setMtpAuthorization(serialized)` (`main_account.cpp:378`)."""
+    """Parse `Account::setMtpAuthorization(serialized)` (`main_account.cpp:380`)."""
     if len(ser) < 16:
         return None
     try:
         sqs = QStream(ser)
         legacy_uid = sqs.i32()
         legacy_dc = sqs.i32()
-        # Exact C++ check: ((uint64(qint32(legacyUserId)) << 32) | uint64(qint32(legacyMainDcId))) == ~uint64(0)
         wide_check = (((legacy_uid & 0xFFFFFFFF) << 32) | (legacy_dc & 0xFFFFFFFF))
         if wide_check == 0xFFFFFFFFFFFFFFFF or (legacy_uid == -1 and legacy_dc == -1):
             user_id = sqs.u64()
@@ -474,21 +473,19 @@ def _try_parse_mtp_auth_blob(ser: bytes) -> tuple[int, int, dict[int, bytes]] | 
         else:
             user_id = legacy_uid if legacy_uid >= 0 else (legacy_uid & 0xFFFFFFFF)
             main_dc_id = legacy_dc
+        if not (1 <= (abs(int(main_dc_id)) % 1000) <= 10):
+            return None
         keys_cnt = sqs.i32()
-        if keys_cnt < 0 or keys_cnt > 32 or sqs.remaining() < keys_cnt * 260:
+        if keys_cnt <= 0 or keys_cnt > 16 or sqs.remaining() < keys_cnt * 260:
             return None
         dc_keys: dict[int, bytes] = {}
         for _ in range(keys_cnt):
             k_dc = sqs.i32()
             k_data = sqs.read_raw(256)
-            dc_keys[int(k_dc)] = k_data
-        # Optional trailing keysToDestroy list
-        if sqs.remaining() >= 4:
-            destroy_cnt = sqs.i32()
-            if destroy_cnt < 0 or destroy_cnt > 32 or sqs.remaining() != destroy_cnt * 260:
+            if not (1 <= (abs(int(k_dc)) % 1000) <= 10):
                 return None
-        elif not sqs.at_end():
-            return None
+            if any(b != 0 for b in k_data):
+                dc_keys[int(k_dc)] = k_data
         if not dc_keys:
             return None
         return int(user_id), int(main_dc_id), dc_keys
@@ -600,8 +597,94 @@ def is_synthetic_tdata_uid(uid: int) -> bool:
     return 900_000_000_000 <= int(uid) < 990_000_000_000
 
 
-def _parse_account_data_file(tdata_dir: Path, local_key: bytes, account_index: int) -> TDataAccount | None:
-    key_name = "data" if account_index == 0 else f"data#{account_index + 1}"
+def _file_key_to_part(fkey: int) -> str:
+    """Convert a 64-bit Telegram Desktop `FileKey` (`lskUserSettings`) into its 16-hex-char filename inside `tdata/<part>/`."""
+    alphabet = "0123456789ABCDEF"
+    out: list[str] = []
+    val = int(fkey) & 0xFFFFFFFFFFFFFFFF
+    for _ in range(16):
+        out.append(alphabet[val & 0x0F])
+        val >>= 4
+    return "".join(out)
+
+
+def _iter_decrypted_subdir_tdfs(sub_dir: Path, local_key: bytes) -> list[bytes]:
+    """Read and decrypt small `TDF$` config files inside `tdata/<part>/` (e.g. `lskUserSettings` in older portable TGs)."""
+    out: list[bytes] = []
+    if not sub_dir.is_dir():
+        return out
+    seen_bases: set[str] = set()
+    # Check `lskUserSettings` (`0x07`) from `map` first if present
+    map_tdf = read_tdf_file(sub_dir / "map")
+    if map_tdf is not None:
+        with contextlib.suppress(Exception):
+            qs = QStream(map_tdf[1])
+            _lsalt = qs.bytearray()
+            _lkey = qs.bytearray()
+            m_enc = qs.bytearray()
+            if m_enc:
+                ms = QStream(decrypt_local(m_enc, local_key))
+                while not ms.at_end():
+                    kt = ms.u32()
+                    if kt in (0x01, 0x03, 0x1A):
+                        cnt = ms.u32()
+                        ms.read_raw(int(cnt) * 16)
+                    elif kt == 0x02:
+                        ms.bytearray()
+                    elif kt == 0x07:  # lskUserSettings
+                        fk = ms.u64()
+                        if fk:
+                            part_fk = _file_key_to_part(fk)
+                            seen_bases.add(part_fk.lower())
+                            fk_tdf = read_tdf_file(sub_dir / part_fk)
+                            if fk_tdf is not None:
+                                enc_b = QStream(fk_tdf[1]).bytearray()
+                                if enc_b:
+                                    out.append(decrypt_local(enc_b, local_key))
+                        break
+                    elif kt in (0x08, 0x09, 0x0A, 0x0B, 0x0E, 0x0F, 0x10, 0x12, 0x13, 0x14, 0x15, 0x18, 0x19, 0x1B, 0x1C, 0x1D):
+                        ms.u64()
+                    elif kt == 0x0D:
+                        ms.u64()
+                        ms.u64()
+                    elif kt == 0x11:
+                        ms.read_raw(32)
+                    elif kt in (0x16, 0x17):
+                        ms.read_raw(24)
+                    else:
+                        break
+
+    with contextlib.suppress(OSError):
+        for entry in sorted(sub_dir.iterdir(), key=lambda x: x.name.lower()):
+            if not entry.is_file():
+                continue
+            with contextlib.suppress(OSError):
+                sz = entry.stat().st_size
+                if sz < 24 or sz > 2 * 1024 * 1024:
+                    continue
+            nm = entry.name
+            base_nm = nm[:-1] if (len(nm) == 17 and nm[-1] in ("s", "0", "1")) else nm
+            if base_nm.lower() in seen_bases or base_nm.lower() == "map":
+                continue
+            seen_bases.add(base_nm.lower())
+            tdf_c = read_tdf_file(sub_dir / base_nm)
+            if tdf_c is not None:
+                with contextlib.suppress(Exception):
+                    enc_c = QStream(tdf_c[1]).bytearray()
+                    if enc_c:
+                        out.append(decrypt_local(enc_c, local_key))
+    return out
+
+
+def _parse_account_data_file(
+    tdata_dir: Path,
+    local_key: bytes,
+    account_index: int,
+    *,
+    data_name: str = "data",
+) -> TDataAccount | None:
+    clean_dn = (data_name or "data").replace("#", "")
+    key_name = clean_dn if account_index == 0 else f"{clean_dn}#{account_index + 1}"
     part = to_file_part(key_name)
 
     dec_candidates: list[bytes] = []
@@ -612,7 +695,11 @@ def _parse_account_data_file(tdata_dir: Path, local_key: bytes, account_index: i
             if enc_map:
                 dec_candidates.append(decrypt_local(enc_map, local_key))
 
-    # Fallback: legacy single-account `tdata/config` or `tdata/map` if `<part>` didn't carry MTP keys
+    # Fallback 1: check `tdata/<part>/` subdirectory (`lskUserSettings` / older portable Telegram Desktop builds)
+    if not dec_candidates or not _extract_mtp_from_decrypted_stream(dec_candidates[0])[2]:
+        dec_candidates.extend(_iter_decrypted_subdir_tdfs(tdata_dir / part, local_key))
+
+    # Fallback 2: legacy single-account `tdata/config` or `tdata/mtp` if `<part>` didn't carry MTP keys
     if account_index == 0:
         for legacy_name in ("config", "mtp", "data_config"):
             ltdf = read_tdf_file(tdata_dir / legacy_name)
@@ -767,6 +854,53 @@ def _try_parse_modern_settings_proxy_blob(blob: bytes) -> str:
         return ""
 
 
+def _try_parse_legacy_connection_type_at(dec: bytes, offset: int) -> str:
+    """Parse `_DBI_CONNECTION_TYPE` (`0x24`) starting right after the 4-byte tag at `offset`."""
+    try:
+        sqs = QStream(dec)
+        sqs.pos = offset
+        conn_type = sqs.i32()
+
+        def _read_legacy_px() -> dict[str, Any] | None:
+            pt = sqs.i32()
+            host = sqs.qstring().strip()
+            port = sqs.i32()
+            user = sqs.qstring()
+            pwd = sqs.qstring()
+            t_s = {3: "socks5", 2: "http", 1025: "socks5", 1026: "http", 1027: "mtproto"}.get(pt)
+            if not t_s or not host or not (1 <= port <= 65535) or len(host) > 255:
+                return None
+            return {"type": t_s, "host": host, "port": port, "user": user, "password": pwd}
+
+        if conn_type in (4, 5):
+            cnt = sqs.i32()
+            if not (0 <= cnt <= 200):
+                return ""
+            idx = sqs.i32()
+            if conn_type == 5:
+                settings_mode = sqs.i32()
+                _calls = sqs.i32()
+            else:
+                settings_mode = 1 if (idx > 0) else 0
+                idx = abs(idx)
+            items = []
+            for _ in range(cnt):
+                px = _read_legacy_px()
+                if px is None:
+                    return ""
+                items.append(px)
+            if settings_mode == 1 and 1 <= idx <= len(items):
+                sel = items[idx - 1]
+                return _format_proxy_url(sel["type"], sel["host"], sel["port"], sel["user"], sel["password"])
+        elif conn_type in (2, 3):
+            px = _read_legacy_px()
+            if px:
+                return _format_proxy_url(px["type"], px["host"], px["port"], px["user"], px["password"])
+    except Exception:
+        pass
+    return ""
+
+
 def extract_tdata_proxy(tdata_dir: Path) -> str:
     """Extract the active SOCKS5/HTTP/MTProto proxy configured inside `tdata/settingss`, or `""` if none/disabled."""
     tdf = read_tdf_file(tdata_dir / "settings")
@@ -788,76 +922,26 @@ def extract_tdata_proxy(tdata_dir: Path) -> str:
         if not dec:
             return ""
 
-        # Scan top-level blocks where easy, plus scan any embedded QByteArray inside dbiApplicationSettings
-        sqs = QStream(dec)
-        while not sqs.at_end():
-            pos_before = sqs.pos
-            try:
-                bid = sqs.u32()
-            except EOFError:
-                break
-            if bid == _DBI_APPLICATION_SETTINGS:
-                try:
-                    app_ser = sqs.bytearray()
-                except Exception:
-                    break
-                # Scan every candidate 4-byte BE length prefix inside app_ser for Core::SettingsProxy
-                n = len(app_ser)
-                for off in range(0, max(0, n - 20)):
-                    blen = struct.unpack(">I", app_ser[off : off + 4])[0]
-                    if 20 <= blen <= n - off - 4:
-                        got = _try_parse_modern_settings_proxy_blob(app_ser[off + 4 : off + 4 + blen])
-                        if got:
-                            return got
-                break
-            elif bid == _DBI_CONNECTION_TYPE:
-                try:
-                    conn_type = sqs.i32()
-                    def _read_legacy_px() -> dict[str, Any] | None:
-                        pt = sqs.i32()
-                        host = sqs.qstring().strip()
-                        port = sqs.i32()
-                        user = sqs.qstring()
-                        pwd = sqs.qstring()
-                        t_s = {3: "socks5", 2: "http", 1025: "socks5", 1026: "http", 1027: "mtproto"}.get(pt)
-                        return {"type": t_s, "host": host, "port": port, "user": user, "password": pwd} if t_s else None
+        # 1. Scan entire decrypted settings stream for modern Core::SettingsProxy (immune to preceding blocks like 0x06)
+        n_dec = len(dec)
+        for off in range(0, max(0, n_dec - 20)):
+            blen = struct.unpack(">I", dec[off : off + 4])[0]
+            if 20 <= blen <= n_dec - off - 4:
+                got = _try_parse_modern_settings_proxy_blob(dec[off + 4 : off + 4 + blen])
+                if got:
+                    return got
 
-                    if conn_type in (4, 5):
-                        cnt = sqs.i32()
-                        idx = sqs.i32()
-                        settings_mode = 1
-                        if conn_type == 5:
-                            settings_mode = sqs.i32()
-                            _calls = sqs.i32()
-                        else:
-                            settings_mode = 1 if (idx > 0) else 0
-                            idx = abs(idx)
-                        items = []
-                        for _ in range(max(0, min(200, cnt))):
-                            px = _read_legacy_px()
-                            if px:
-                                items.append(px)
-                        if settings_mode == 1 and 1 <= idx <= len(items):
-                            sel = items[idx - 1]
-                            return _format_proxy_url(sel["type"], sel["host"], sel["port"], sel["user"], sel["password"])
-                    else:
-                        px = _read_legacy_px()
-                        if px and conn_type in (2, 3):
-                            return _format_proxy_url(px["type"], px["host"], px["port"], px["user"], px["password"])
-                except Exception:
-                    pass
+        # 2. Scan entire decrypted settings stream for `_DBI_CONNECTION_TYPE` (0x00000024) used in older TDesktop builds
+        tag_conn = struct.pack(">I", _DBI_CONNECTION_TYPE)
+        pos = 0
+        while True:
+            idx = dec.find(tag_conn, pos)
+            if idx < 0 or idx + 20 > n_dec:
                 break
-            else:
-                sqs.pos = pos_before + 4
-                # If dbiApplicationSettings wasn't the first block, scan raw `dec` for SettingsProxy directly
-                n_dec = len(dec)
-                for off in range(0, max(0, n_dec - 20)):
-                    blen = struct.unpack(">I", dec[off : off + 4])[0]
-                    if 20 <= blen <= n_dec - off - 4:
-                        got = _try_parse_modern_settings_proxy_blob(dec[off + 4 : off + 4 + blen])
-                        if got:
-                            return got
-                break
+            got_legacy = _try_parse_legacy_connection_type_at(dec, idx + 4)
+            if got_legacy:
+                return got_legacy
+            pos = idx + 1
     except Exception as exc:
         logger.debug("extract_tdata_proxy(%s) warning: %s", tdata_dir, exc)
     return ""
@@ -954,6 +1038,32 @@ def infer_alias_and_folder(tdata_dir: Path, root_dir: Path | None = None) -> tup
     return alias, folder
 
 
+def _discover_key_data_names(tdata_dir: Path) -> list[str]:
+    """Return all `dataName` prefixes (`key_<dataName>s`) present in `tdata_dir`, with `'data'` first."""
+    names: list[str] = []
+    if read_tdf_file(tdata_dir / "key_data") is not None:
+        names.append("data")
+    with contextlib.suppress(OSError):
+        for f in sorted(tdata_dir.iterdir(), key=lambda x: x.name.lower()):
+            if not f.is_file():
+                continue
+            low = f.name.lower()
+            if not low.startswith("key_") or low.endswith(".corrupt"):
+                continue
+            raw_stem = f.name[4:]
+            if raw_stem and raw_stem[-1] in ("s", "0", "1") and read_tdf_file(tdata_dir / ("key_" + raw_stem[:-1])) is not None:
+                dn = raw_stem[:-1]
+            elif raw_stem and read_tdf_file(tdata_dir / ("key_" + raw_stem)) is not None:
+                dn = raw_stem
+            else:
+                continue
+            if dn and dn not in names:
+                names.append(dn)
+    if not names:
+        names.append("data")
+    return names
+
+
 def read_tdata_accounts(
     path: str | Path,
     *,
@@ -962,32 +1072,81 @@ def read_tdata_accounts(
 ) -> list[TDataAccount]:
     """Read all authorized Telegram accounts + proxy from a `tdata` folder (or its parent portable TG folder)."""
     p = Path(path).resolve()
-    tdata_dir = p if p.name.lower() == "tdata" or read_tdf_file(p / "key_data") is not None else (p / "tdata")
+    tdata_dir = p if p.name.lower() == "tdata" or is_tdata_dir(p) else (p / "tdata")
     if not tdata_dir.is_dir():
         raise TDataError(f"Папка tdata не найдена по пути: {p}")
 
-    local_key, indices, active_idx = _unlock_key_data(tdata_dir, passcode=passcode)
     proxy_url = extract_tdata_proxy(tdata_dir)
     exe_path = find_exe_near_tdata(tdata_dir)
     alias_base, folder_base = infer_alias_and_folder(tdata_dir, root_dir=root_dir)
     work_dir = str(tdata_dir.parent)
 
     accounts: list[TDataAccount] = []
-    for idx in indices:
-        acc = _parse_account_data_file(tdata_dir, local_key, idx)
-        if acc is None:
+    seen_auth_hashes: set[bytes] = set()
+    last_err: Exception | None = None
+
+    for dn in _discover_key_data_names(tdata_dir):
+        try:
+            if dn == "data":
+                local_key, indices, active_idx = _unlock_key_data(tdata_dir, passcode=passcode)
+            else:
+                # Temporarily unlock `key_<dn>` using the same KeyData layout
+                tdf_custom = read_tdf_file(tdata_dir / f"key_{dn}")
+                if tdf_custom is None:
+                    continue
+                qs = QStream(tdf_custom[1])
+                o_salt, o_enc, i_enc = qs.bytearray(), qs.bytearray(), qs.bytearray()
+                if len(o_salt) != 32 or not o_enc:
+                    continue
+                local_key = None
+                pb = (passcode or "").encode("utf-8")
+                for pt in ([pb, b""] if pb else [b""]):
+                    for kdf_fn in (_create_local_key, _create_legacy_local_key):
+                        with contextlib.suppress(Exception):
+                            dec_k = decrypt_local(o_enc, kdf_fn(pt, o_salt))
+                            if len(dec_k) >= 256:
+                                local_key = dec_k[:256]
+                                break
+                    if local_key is not None:
+                        break
+                if local_key is None:
+                    continue
+                iqs = QStream(decrypt_local(i_enc, local_key))
+                cnt = iqs.i32()
+                if cnt <= 0 or cnt > 32:
+                    continue
+                indices = [iqs.i32() for _ in range(cnt)]
+                active_idx = iqs.i32() if not iqs.at_end() else indices[0]
+        except TDataPasscodeRequired as exc:
+            last_err = exc
             continue
-        acc.is_active = (idx == active_idx)
-        acc.tdata_dir = str(tdata_dir)
-        acc.work_dir = work_dir
-        acc.exe_path = exe_path
-        acc.proxy_url = proxy_url
-        acc.suggested_folder = folder_base
-        if alias_base:
-            acc.suggested_alias = alias_base if len(indices) == 1 else f"{alias_base} (#{idx + 1})"
-        accounts.append(acc)
+        except Exception as exc:
+            last_err = exc
+            continue
+
+        for idx in indices:
+            acc = _parse_account_data_file(tdata_dir, local_key, idx, data_name=dn)
+            if acc is None:
+                continue
+            ah = hashlib.sha256(acc.auth_key).digest()
+            if ah in seen_auth_hashes:
+                continue
+            seen_auth_hashes.add(ah)
+            acc.is_active = (idx == active_idx)
+            acc.tdata_dir = str(tdata_dir)
+            acc.work_dir = work_dir
+            acc.exe_path = exe_path
+            acc.proxy_url = proxy_url
+            acc.suggested_folder = folder_base
+            if alias_base:
+                acc.suggested_alias = alias_base if len(indices) == 1 else f"{alias_base} (#{idx + 1})"
+            accounts.append(acc)
 
     if not accounts:
+        if isinstance(last_err, TDataPasscodeRequired):
+            raise last_err
+        if last_err is not None and isinstance(last_err, TDataError):
+            raise last_err
         raise TDataError(f"В папке {tdata_dir} не найдено авторизованных сессий (аккаунт разлогинен).")
     return accounts
 
@@ -1023,7 +1182,13 @@ def is_tdata_dir(p: Path) -> bool:
         if read_tdf_file(p / "key_data") is not None:
             return True
         part0 = to_file_part("data")
-        return read_tdf_file(p / part0 / "map") is not None or read_tdf_file(p / "map") is not None
+        if read_tdf_file(p / part0 / "map") is not None or read_tdf_file(p / "map") is not None:
+            return True
+        for f in p.iterdir():
+            if f.is_file() and f.name.lower().startswith("key_") and not f.name.lower().endswith(".corrupt"):
+                if f.stat().st_size >= 24 and f.read_bytes()[:4] == b"TDF$":
+                    return True
+        return False
     except OSError:
         return False
 
@@ -1141,7 +1306,9 @@ def close_desktop_telegram_for_workdir(work_dir: str | Path, *, running_instance
     if not pids:
         return 0
 
-    # 1. Send WM_CLOSE to top-level windows of those PIDs so Telegram flushes smoothly
+    # Gentle WM_CLOSE only (skip if `tupdates` staged update exists so portable Telegram never launches broken Updater.exe)
+    if (Path(work_dir) / "tupdates").is_dir():
+        return 0
     WM_CLOSE = 0x0010
     try:
         user32 = ctypes.windll.user32
@@ -1159,9 +1326,7 @@ def close_desktop_telegram_for_workdir(work_dir: str | Path, *, running_instance
     except Exception:
         pass
 
-    # 2. Wait briefly; if still alive (e.g. minimized to tray ignoring WM_CLOSE), terminate cleanly
     deadline = time.monotonic() + max(0.3, wait_s)
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     while time.monotonic() < deadline:
         still = [
             p
@@ -1171,16 +1336,7 @@ def close_desktop_telegram_for_workdir(work_dir: str | Path, *, running_instance
         if not still:
             return len(pids)
         time.sleep(0.25)
-
-    for pid in pids:
-        with contextlib.suppress(Exception):
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                timeout=5,
-                creationflags=creationflags,
-            )
-    return len(pids)
+    return 0
 
 
 def launch_desktop_telegram(exe_path: str | Path, work_dir: str | Path | None = None) -> int:

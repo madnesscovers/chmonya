@@ -374,9 +374,10 @@ def make_telethon_client(
     api_id: int | str | None = None,
     api_hash: str | None = None,
 ) -> TelegramClient:
-    def_id, def_hash = vault.tg_api()
-    eff_api_id = int(api_id) if api_id else int(def_id)
-    eff_api_hash = str(api_hash).strip() if api_hash else def_hash
+    from maxtg.tdata import TDESKTOP_API_HASH, TDESKTOP_API_ID
+
+    eff_api_id = int(api_id) if api_id else int(TDESKTOP_API_ID)
+    eff_api_hash = str(api_hash).strip() if api_hash else str(TDESKTOP_API_HASH)
     pspec = parse_proxy_spec(proxy_raw) if isinstance(proxy_raw, str) else proxy_raw
     ptuple = telethon_proxy_tuple(pspec)
     kwargs: dict[str, Any] = {

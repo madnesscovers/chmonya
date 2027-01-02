@@ -451,3 +451,168 @@ def test_shop_tdata_preblocks_zero_userid_cyrillic_telegram_subfolder_and_batch_
 
     asyncio.run(_run_check())
 
+
+def test_no_autoclose_by_default_widgethelper_safe_subdir_tdata_and_anti_mixup(
+    isolated_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    1) `vault.get_tdata_auto_close_exe()` is `False` by default (windows stay open, no Updater.exe popups).
+    2) `TelegramWidgetHelper.exe` in `modules\\x64` never crashes or aborts `discover_running_desktop_telegrams()`,
+       and `Updater.exe` next to `tdata` still resolves `work_dir` to that portable Telegram folder.
+    3) Subdirectory `tdata/<part>/<FileKey>s` (`lskUserSettings` without root `<part>s`) + legacy `0x24` proxy
+       preceded by `0x06` block decrypts both `auth_key` and proxy cleanly.
+    4) Two `tdata` folders (`т1` and `т2`) carrying the exact same template `user_id` but different `auth_key`s
+       NEVER overwrite or mix up each other's `.session` or proxy (`auth_key_fp` isolation + `me.id` resolution).
+    """
+    import aiohttp
+    import maxtg.dolphin as dolphin_mod
+    import maxtg.maxweb as maxweb_mod
+    from types import SimpleNamespace
+    from maxtg import vault
+    from maxtg.app import App, scan_and_import_tdata_sources
+    from maxtg.archive import Archive
+    from maxtg.dolphin import Dolphin, discover_running_desktop_telegrams, load_accounts_meta, session_path_for_pid
+    from maxtg.relay import Relay
+    from maxtg.tdata import (
+        _DBI_CONNECTION_TYPE,
+        _DBI_MTP_AUTHORIZATION,
+        _create_local_key,
+        _file_key_to_part,
+        to_file_part,
+    )
+    from maxtg.webapp import MiniApp
+
+    # 1. Default auto-close MUST be False
+    assert vault.get_tdata_auto_close_exe() is False
+
+    desk = tmp_path / "Администратор" / "Desktop"
+    t1_tg = desk / "т1" / "Telegram"
+    t2_tg = desk / "т2" / "Telegram"
+    t3_tg = desk / "т3" / "Telegram"
+    for d in (t1_tg, t2_tg, t3_tg):
+        (d / "tdata").mkdir(parents=True, exist_ok=True)
+        (d / "Telegram.exe").write_bytes(b"MZ_FAKE")
+    (t2_tg / "Updater.exe").write_bytes(b"MZ_UPD")
+    (t1_tg / "modules" / "x64").mkdir(parents=True, exist_ok=True)
+    helper_exe = t1_tg / "modules" / "x64" / "TelegramWidgetHelper.exe"
+    helper_exe.write_bytes(b"MZ_HELPER")
+
+    # 2. Mock psutil.process_iter with TelegramWidgetHelper.exe BEFORE t2 Updater.exe and t3 Telegram.exe
+    fake_procs = [
+        SimpleNamespace(
+            info={"pid": 1001, "name": "Telegram.exe", "exe": str(t1_tg / "Telegram.exe"), "cmdline": [str(t1_tg / "Telegram.exe")], "cwd": str(t1_tg)},
+            open_files=lambda: [],
+        ),
+        SimpleNamespace(
+            info={"pid": 1002, "name": "TelegramWidgetHelper.exe", "exe": str(helper_exe), "cmdline": [str(helper_exe)], "cwd": str(t1_tg / "modules" / "x64")},
+            open_files=lambda: [],
+        ),
+        SimpleNamespace(
+            info={"pid": 1003, "name": "Updater.exe", "exe": str(t2_tg / "Updater.exe"), "cmdline": [str(t2_tg / "Updater.exe")], "cwd": str(t2_tg)},
+            open_files=lambda: [],
+        ),
+        SimpleNamespace(
+            info={"pid": 1004, "name": "Telegram.exe", "exe": str(t3_tg / "Telegram.exe"), "cmdline": [str(t3_tg / "Telegram.exe")], "cwd": str(t3_tg)},
+            open_files=lambda: [],
+        ),
+    ]
+    import psutil
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_kw: fake_procs)
+    monkeypatch.setattr(dolphin_mod, "_enum_window_titles_by_pid", lambda: {})
+
+    discovered = discover_running_desktop_telegrams()
+    disc_dirs = {Path(p.work_dir).resolve() for p in discovered}
+    assert disc_dirs == {t1_tg.resolve(), t2_tg.resolve(), t3_tg.resolve()}
+
+    # 3. Build t1 & t2 with the EXACT SAME template user_id=777000111 but distinct auth_keys & proxies,
+    #    and build t3 using subdirectory `tdata/D877F783D5D3EF8C/<FileKey>s` + legacy 0x24 proxy after 0x06 block!
+    shared_template_uid = 777000111
+    key_t1 = bytes([0x11]) * 256
+    key_t2 = bytes([0x22]) * 256
+    key_t3 = bytes([0x33]) * 256
+
+    _build_synthetic_tdata(t1_tg / "tdata", [(shared_template_uid, 2, key_t1)], proxy_cfg=(1, "10.0.0.1", 1080, "u1", "p1"))
+    _build_synthetic_tdata(t2_tg / "tdata", [(shared_template_uid, 2, key_t2)], proxy_cfg=(1, "10.0.0.2", 1080, "u2", "p2"))
+
+    # t3: subdirectory `tdata/<part>/<settingsKey>s` without root `<part>s` + legacy `0x24` proxy after `0x06`
+    lk3 = os.urandom(256)
+    os3 = os.urandom(32)
+    wk3 = _create_local_key(b"", os3)
+    kd3 = _qba(os3) + _qba(_encrypt_local(lk3, wk3)) + _qba(_encrypt_local(struct.pack(">iii", 1, 0, 0), lk3))
+    _write_tdf(t3_tg / "tdata" / "key_data", kd3)
+
+    part0 = to_file_part("data")
+    fkey_u64 = 0x123456789ABCDEF0
+    map_inner = struct.pack(">IQ", 0x07, fkey_u64)  # lskUserSettings -> FileKey
+    _write_tdf(t3_tg / "tdata" / part0 / "map", _qba(b"") + _qba(b"") + _qba(_encrypt_local(map_inner, lk3)))
+
+    mtp3 = struct.pack(">iiQi", -1, -1, 6003003003, 2) + struct.pack(">ii", 1, 2) + key_t3 + b"\x99\x88"  # trailing extra bytes
+    uset3 = struct.pack(">I", _DBI_MTP_AUTHORIZATION) + _qba(mtp3)
+    _write_tdf(t3_tg / "tdata" / part0 / _file_key_to_part(fkey_u64), _qba(_encrypt_local(uset3, lk3)))
+
+    s_salt3 = os.urandom(32)
+    s_key3 = _create_local_key(b"", s_salt3)
+    legacy_px_plain = (
+        struct.pack(">Ii", 0x06, 1)  # dbiAutoStart=1 pre-block BEFORE dbiConnectionType!
+        + struct.pack(">Ii", _DBI_CONNECTION_TYPE, 3)  # conn_type=3 (proxy enabled)
+        + struct.pack(">i", 3) + _qstr("10.0.0.3") + struct.pack(">i", 5050) + _qstr("u3") + _qstr("p3")
+    )
+    _write_tdf(t3_tg / "tdata" / "settings", _qba(s_salt3) + _qba(_encrypt_local(legacy_px_plain, s_key3)))
+
+    scan_res = scan_and_import_tdata_sources(roots=[], include_running=True)
+    assert scan_res["closed_processes"] == 0
+    assert len(scan_res["all_pids"]) == 3, f"Expected all 3 open TGs imported without collision, got {scan_res}"
+
+    # Verify all 3 proxies and folders stayed completely isolated (zero mix-up!)
+    real_uid1, real_uid2, real_uid3 = 6001001001, 6002002002, 6003003003
+    clients_by_session_key: dict[bytes, FakeTelethonClient] = {
+        key_t1: FakeTelethonClient(FakeTelethonUser(real_uid1, "Аккаунт", "Первый", username="acc_t1"), {}, {}),
+        key_t2: FakeTelethonClient(FakeTelethonUser(real_uid2, "Аккаунт", "Второй", username="acc_t2"), {}, {}),
+        key_t3: FakeTelethonClient(FakeTelethonUser(real_uid3, "Аккаунт", "Третий", username="acc_t3"), {}, {}),
+    }
+
+    def _make_cl(sp: Any, proxy_raw: Any = None, **_kw: Any):
+        s_str = str(sp)
+        if s_str.endswith(".session"):
+            s_str = s_str[:-8]
+        sq = SQLiteSession(s_str)
+        try:
+            ak = sq.auth_key.key
+        finally:
+            sq.close()
+        return clients_by_session_key[ak]
+
+    monkeypatch.setattr(maxweb_mod, "make_telethon_client", _make_cl)
+
+    async def _verify_live() -> None:
+        owner_id = vault.effective_owner_id()
+        async with aiohttp.ClientSession() as http:
+            relay = Relay(None, owner_id, include_groups=True, big=None)
+            mini = MiniApp(relay, "", owner_id)
+            archive = Archive(isolated_env / "archive")
+            mini.archive = archive
+            relay.mini = mini
+            relay.archive = archive
+            app = App(http, Dolphin("", http), relay, mini)
+
+            await app.launch_all()
+            assert set(relay.tabs.keys()) == {real_uid1, real_uid2, real_uid3}
+            assert vault.get_profile_proxy(real_uid1) == "socks5://u1:p1@10.0.0.1:1080"
+            assert vault.get_profile_proxy(real_uid2) == "socks5://u2:p2@10.0.0.2:1080"
+            assert vault.get_profile_proxy(real_uid3) == "socks5://u3:p3@10.0.0.3:5050"
+            assert vault.get_profile_folder(real_uid1) == "т1"
+            assert vault.get_profile_folder(real_uid2) == "т2"
+            assert vault.get_profile_folder(real_uid3) == "т3"
+            assert session_path_for_pid(real_uid1).is_file()
+            assert session_path_for_pid(real_uid2).is_file()
+            assert session_path_for_pid(real_uid3).is_file()
+            assert len(load_accounts_meta()) == 3
+
+            await app.shutdown()
+            archive.close()
+
+    asyncio.run(_verify_live())
+
+

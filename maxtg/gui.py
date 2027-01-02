@@ -122,10 +122,29 @@ class TgDesktopGUI:
         self._refresh_tdata_summary()
         self._refresh_profiles_table()
         self._poll_ui()
+        self.root.after(250, self._silent_startup_tdata_scan)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         if autostart:
-            self.root.after(400, self._start_server)
+            self.root.after(500, self._start_server)
+
+    def _silent_startup_tdata_scan(self) -> None:
+        if not vault.get_tdata_auto_scan():
+            return
+
+        def _bg_scan() -> None:
+            from maxtg.app import scan_and_import_tdata_sources
+
+            try:
+                res = scan_and_import_tdata_sources(include_running=True, close_exe=False)
+                if res.get("all_pids") or res.get("new_pids"):
+                    self.root.after(0, self._refresh_tdata_summary)
+                    self.root.after(0, self._refresh_profiles_table)
+                    self.root.after(0, self._notify_live_server_accounts_changed)
+            except Exception as exc:
+                logger.debug("startup tdata scan warning: %s", exc)
+
+        threading.Thread(target=_bg_scan, daemon=True, name="gui-startup-tdata").start()
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -305,7 +324,7 @@ class TgDesktopGUI:
         self.var_tdata_autoclose = tk.BooleanVar(value=vault.get_tdata_auto_close_exe())
         tk.Checkbutton(
             td_row2,
-            text="🔒 Держать окна Telegram.exe закрытыми (работа в фоне без траты ОЗУ и конфликта сессий)",
+            text="🔒 Закрывать окна Telegram.exe при подхвате (по умолчанию ВЫКЛ — открытые ТГ не закрываются)",
             variable=self.var_tdata_autoclose,
             command=lambda: vault.set_tdata_auto_close_exe(bool(self.var_tdata_autoclose.get())),
             bg=BG_CARD,
